@@ -5,8 +5,11 @@ import {
 	applyTemplate,
 	buildMultipart,
 	calloutBlock,
+	chunkText,
+	extensionForMime,
 	formatDiarizedSegments,
 	formatDuration,
+	isContextLengthError,
 	isNewerVersion,
 	joinUrl,
 	normalizeTag,
@@ -150,6 +153,22 @@ test('parseTranscriptResponse renders diarized segments as speaker turns', () =>
 	assert.equal(parseTranscriptResponse(body), 'Speaker 1: hello\nSpeaker 2: hi there\nSpeaker 1: bye');
 });
 
+test('parseTranscriptResponse unwraps nested WhisperX-align segments', () => {
+	// WhisperX API server shape: segments is a dict holding the list + word_segments.
+	const body = JSON.stringify({
+		text: 'hello hi',
+		segments: {
+			segments: [
+				{ text: 'hello', speaker: 'SPEAKER_00' },
+				{ text: 'hi', speaker: 'SPEAKER_01' },
+			],
+			word_segments: [{ word: 'hello', speaker: 'SPEAKER_00' }],
+		},
+	});
+	assert.equal(parseTranscriptResponse(body), 'Speaker 1: hello\nSpeaker 2: hi');
+	assert.equal(responseHasSpeakers(body), true);
+});
+
 test('responseHasSpeakers detects speaker labels only when present', () => {
 	assert.equal(responseHasSpeakers('{"segments":[{"text":"a","speaker":"SPEAKER_00"}]}'), true);
 	// vLLM-style: segments with timestamps but no speaker field.
@@ -180,6 +199,11 @@ test('yamlString quotes only when needed', () => {
 	// Backslashes must be escaped before quotes, or the double-quoted scalar is invalid YAML.
 	assert.equal(yamlString('C:\\Users'), '"C:\\\\Users"');
 	assert.equal(yamlString('a\\"b'), '"a\\\\\\"b"');
+	// Newlines/control chars must not break out of the scalar.
+	assert.equal(yamlString('Ann\nBob'), '"Ann\\nBob"');
+	assert.equal(yamlString('a\rb'), '"a\\rb"');
+	assert.equal(yamlString('a\tb'), '"a\\tb"');
+	assert.equal(yamlString('a\u0007b'), '"a\\u0007b"');
 });
 
 test('calloutBlock prefixes every line and handles blanks', () => {
@@ -222,6 +246,47 @@ test('buildMultipart produces a well-formed body and boundary', () => {
 	assert.ok(decoded.includes('name="file"; filename="a.webm"'));
 	assert.ok(decoded.includes('Content-Type: audio/webm'));
 	assert.ok(decoded.includes(`--${boundary}--`));
+});
+
+test('buildMultipart sanitizes quotes and CRLF in the filename header', () => {
+	const data = new Uint8Array([1]).buffer;
+	const { body } = buildMultipart(
+		{ model: 'm' },
+		{ field: 'file', filename: 'a"\r\nInjected: x.mp3', type: 'audio/mpeg', data }
+	);
+	const decoded = new TextDecoder('utf-8', { fatal: false }).decode(body);
+	// The injection attempt must stay inside the filename value, on one line.
+	assert.ok(!decoded.includes('\r\nInjected:'));
+	assert.ok(decoded.includes('filename="a___Injected: x.mp3"'));
+});
+
+test('extensionForMime maps recording mime types to file extensions', () => {
+	assert.equal(extensionForMime('audio/webm;codecs=opus'), 'webm');
+	assert.equal(extensionForMime('audio/webm'), 'webm');
+	assert.equal(extensionForMime('audio/ogg;codecs=opus'), 'ogg');
+	assert.equal(extensionForMime('audio/mp4'), 'm4a');
+	assert.equal(extensionForMime('AUDIO/MPEG'), 'mp3');
+	assert.equal(extensionForMime(''), 'webm');
+});
+
+test('isContextLengthError recognizes common server wordings', () => {
+	assert.equal(isContextLengthError('This model\'s maximum context length is 8192 tokens'), true);
+	assert.equal(isContextLengthError('{"code":"context_length_exceeded"}'), true);
+	assert.equal(isContextLengthError('prompt too long: exceeds the token limit'), true);
+	assert.equal(isContextLengthError('Transcription timed out after 300s'), false);
+	assert.equal(isContextLengthError('LLM request failed (HTTP 503)'), false);
+});
+
+test('chunkText splits on lines, hard-splits long lines, keeps all content', () => {
+	const text = Array.from({ length: 10 }, (_, i) => `line ${i} ${'x'.repeat(20)}`).join('\n');
+	const chunks = chunkText(text, 100);
+	assert.ok(chunks.length > 1);
+	for (const c of chunks) assert.ok(c.length <= 100);
+	assert.equal(chunks.join('\n'), text);
+
+	const long = chunkText('y'.repeat(250), 100);
+	assert.deepEqual(long.map((c) => c.length), [100, 100, 50]);
+	assert.deepEqual(chunkText('   \n ', 100), []);
 });
 
 test('recordedMs sums banked time and the live segment', () => {

@@ -252,11 +252,24 @@ function segmentHasSpeaker(seg: unknown): boolean {
 	return isRecord(seg) && !!seg.speaker;
 }
 
+/**
+ * The segment list of a transcription response. Tolerates WhisperX-align
+ * servers (e.g. the WhisperX API server) that nest the list one level down:
+ * `{segments: {segments: [...], word_segments: [...]}}` instead of a bare array.
+ */
+function segmentList(data: JsonRecord): unknown[] | null {
+	if (Array.isArray(data.segments)) return data.segments as unknown[];
+	const inner = data.segments;
+	if (isRecord(inner) && Array.isArray(inner.segments)) return inner.segments as unknown[];
+	return null;
+}
+
 /** True if a transcription response body carries any per-segment speaker labels. */
 export function responseHasSpeakers(rawText: string): boolean {
 	try {
 		const data: unknown = JSON.parse(rawText);
-		return isRecord(data) && Array.isArray(data.segments) && data.segments.some(segmentHasSpeaker);
+		const segments = isRecord(data) ? segmentList(data) : null;
+		return !!segments && segments.some(segmentHasSpeaker);
 	} catch {
 		return false;
 	}
@@ -272,7 +285,7 @@ export function parseTranscriptResponse(rawText: string): string {
 	}
 	if (typeof data === 'string') return data.trim();
 	if (!isRecord(data)) return rawText.trim();
-	const segments = Array.isArray(data.segments) ? data.segments : null;
+	const segments = segmentList(data);
 	// Speaker-labeled segments (diarization) take priority — otherwise we'd flatten
 	// the transcript and lose the "who said what" the diarizer worked to produce.
 	if (segments && segments.some(segmentHasSpeaker)) {
@@ -301,10 +314,83 @@ function deepTranscript(data: JsonRecord): string | null {
 
 /** Quote a value for YAML frontmatter when it contains characters that need it. */
 export function yamlString(value: string): string {
-	if (/[:#[\]{}",&*!|>%@`\\]/.test(value) || /^\s|\s$/.test(value)) {
-		return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+	// Newlines/control chars must be escaped too, or a free-text participant
+	// (e.g. "Ann\ntags: [x]") breaks out of the scalar and corrupts the YAML.
+	const hasControl = [...value].some((c) => {
+		const n = c.charCodeAt(0);
+		return n < 32 || n === 127;
+	});
+	if (/[:#[\]{}",&*!|>%@`\\\n\r\t]/.test(value) || hasControl || /^\s|\s$/.test(value)) {
+		let escaped = '';
+		for (const c of value) {
+			if (c === '\\') escaped += '\\\\';
+			else if (c === '"') escaped += '\\"';
+			else if (c === '\n') escaped += '\\n';
+			else if (c === '\r') escaped += '\\r';
+			else if (c === '\t') escaped += '\\t';
+			else if (c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) {
+				escaped += '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0');
+			} else escaped += c;
+		}
+		return '"' + escaped + '"';
 	}
 	return value;
+}
+
+/** File extension for a recording mime type (parameters like codecs are ignored). */
+export function extensionForMime(mime: string): string {
+	const clean = mime.split(';')[0].trim().toLowerCase();
+	const map: Record<string, string> = {
+		'audio/webm': 'webm',
+		'audio/ogg': 'ogg',
+		'audio/mp4': 'm4a',
+		'audio/mpeg': 'mp3',
+		'audio/wav': 'wav',
+		'audio/x-wav': 'wav',
+		'audio/flac': 'flac',
+		'audio/aac': 'aac',
+	};
+	if (map[clean]) return map[clean];
+	const subtype = clean.split('/')[1]?.replace(/[^a-z0-9]/g, '');
+	return subtype || 'webm';
+}
+
+/** True when an LLM error message looks like a context-length rejection. */
+export function isContextLengthError(message: string): boolean {
+	return /context_length|context length|max_model_len|maximum context|too many tokens|exceeds?.*(token|context)|reduce the length/i.test(
+		message
+	);
+}
+
+/**
+ * Split text into chunks of at most `maxChars`, breaking on line boundaries
+ * where possible (hard-splitting only over-long lines). Used to map-reduce
+ * summarization of transcripts too long for the model's context window.
+ */
+export function chunkText(text: string, maxChars: number): string[] {
+	const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 8000;
+	const chunks: string[] = [];
+	let current = '';
+	const flush = () => {
+		if (current.trim()) chunks.push(current.trim());
+		current = '';
+	};
+	for (const line of text.split('\n')) {
+		if (line.length > cap) {
+			flush();
+			for (let i = 0; i < line.length; i += cap) chunks.push(line.slice(i, i + cap));
+			continue;
+		}
+		const candidate = current ? current + '\n' + line : line;
+		if (candidate.length > cap) {
+			flush();
+			current = line;
+		} else {
+			current = candidate;
+		}
+	}
+	flush();
+	return chunks;
 }
 
 /** Build an Obsidian callout block, prefixing every line of `content` with `> `. */
@@ -343,16 +429,27 @@ export function buildMultipart(
 	fields: Record<string, string>,
 	file: { field: string; filename: string; type: string; data: ArrayBuffer }
 ): { body: ArrayBuffer; contentType: string } {
-	const boundary = '----Scuttlebutt' + Date.now().toString(16) + Math.floor(Math.random() * 1e9).toString(16);
+	// Crypto-random boundary when available (Node/Electron both have it); the
+	// filename is sanitized so quotes/CRLF in an imported name can't inject headers.
+	const rand = (n: number) => {
+		const bytes = new Uint8Array(n);
+		if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+			crypto.getRandomValues(bytes);
+			return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+		}
+		return Date.now().toString(16) + Math.floor(Math.random() * 1e9).toString(16);
+	};
+	const boundary = '----Scuttlebutt' + rand(12);
 	const enc = new TextEncoder();
 	const chunks: Uint8Array[] = [];
 	const push = (s: string) => chunks.push(enc.encode(s));
+	const safeHeader = (v: string) => v.replace(/["\\\r\n]/g, '_');
 
 	for (const [key, value] of Object.entries(fields)) {
-		push(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`);
+		push(`--${boundary}\r\nContent-Disposition: form-data; name="${safeHeader(key)}"\r\n\r\n${value}\r\n`);
 	}
 	push(
-		`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${file.filename}"\r\n` +
+		`--${boundary}\r\nContent-Disposition: form-data; name="${safeHeader(file.field)}"; filename="${safeHeader(file.filename)}"\r\n` +
 			`Content-Type: ${file.type}\r\n\r\n`
 	);
 	chunks.push(new Uint8Array(file.data));
