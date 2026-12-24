@@ -37,6 +37,14 @@ export interface ScuttlebuttSettings {
 	llmModel: string;
 	llmModels: ModelOption[];
 	llmTimeout: number; // seconds; 0 = wait indefinitely
+	// Optional fallback LLM: retried when the primary rejects the prompt as too
+	// long for its context, before chunked summarization kicks in. Active when
+	// both endpoint and model are set.
+	llmFallbackEndpoint: string;
+	llmFallbackApiKey: string;
+	llmFallbackModel: string;
+	llmFallbackModels: ModelOption[];
+	llmFallbackTimeout: number; // seconds; 0 = wait indefinitely
 	reasoningEffort: ReasoningLevel; // 'off' disables model thinking; effort levels enable it
 	streamSummary: boolean; // stream the summary token-by-token into the review pane
 	summaryMaxTokens: number; // answer-token budget for the summary (before reasoning headroom)
@@ -108,7 +116,7 @@ export const DEFAULT_SETTINGS: ScuttlebuttSettings = {
 	sttModel: '',
 	sttModels: [],
 	sttLanguage: 'auto',
-	sttDiarize: false,
+	sttDiarize: true,
 	sttTimeout: 300,
 
 	llmEndpoint: 'http://localhost:8000/v1',
@@ -116,6 +124,11 @@ export const DEFAULT_SETTINGS: ScuttlebuttSettings = {
 	llmModel: '',
 	llmModels: [],
 	llmTimeout: 300,
+	llmFallbackEndpoint: '',
+	llmFallbackApiKey: '',
+	llmFallbackModel: '',
+	llmFallbackModels: [],
+	llmFallbackTimeout: 300,
 	reasoningEffort: 'off',
 	streamSummary: true,
 	summaryMaxTokens: DEFAULT_SUMMARY_MAX_TOKENS,
@@ -197,6 +210,8 @@ export interface MeetingSession {
 	progressLabel: string;
 	progressPct: number;
 	savedNotePath: string | null;
+	savedAudioPath: string | null; // audio copied on first save; reused on re-save
+	warnings: string[]; // non-fatal degradations shown in the sidebar until the next session
 }
 
 export function newSession(
@@ -231,6 +246,8 @@ export function newSession(
 		progressLabel: '',
 		progressPct: 0,
 		savedNotePath: null,
+		savedAudioPath: null,
+		warnings: [],
 	};
 }
 

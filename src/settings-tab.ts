@@ -29,11 +29,13 @@ import { testEndpoint } from './ai';
 import type ScuttlebuttPlugin from './main';
 
 interface EndpointOpts {
-	endpointKey: 'sttEndpoint' | 'llmEndpoint';
-	apiKeyKey: 'sttApiKey' | 'llmApiKey';
-	modelKey: 'sttModel' | 'llmModel';
-	modelsKey: 'sttModels' | 'llmModels';
-	timeoutKey: 'sttTimeout' | 'llmTimeout';
+	endpointKey: 'sttEndpoint' | 'llmEndpoint' | 'llmFallbackEndpoint';
+	apiKeyKey: 'sttApiKey' | 'llmApiKey' | 'llmFallbackApiKey';
+	modelKey: 'sttModel' | 'llmModel' | 'llmFallbackModel';
+	modelsKey: 'sttModels' | 'llmModels' | 'llmFallbackModels';
+	timeoutKey: 'sttTimeout' | 'llmTimeout' | 'llmFallbackTimeout';
+	/** Heading for the server group (defaults to "Server"). */
+	heading?: string;
 }
 
 type SettingsTab = 'general' | 'transcription' | 'summary' | 'capture' | 'output';
@@ -49,6 +51,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 	// Model dropdowns by settings key, so the Test button can repopulate its own
 	// endpoint's dropdown in place without a re-render (keeping the status visible).
 	private modelDropdowns = new Map<string, DropdownComponent>();
+	private modelTextInputs = new Map<string, TextComponent>();
 	// Remembered across opens so reopening settings lands on the last-used tab.
 	private activeTab: SettingsTab = 'general';
 
@@ -129,6 +132,15 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		const version = this.plugin.manifest.version;
 		const latest = this.plugin.settings.latestKnownVersion;
 		const hasUpdate = !!latest && isNewerVersion(latest, version);
+
+		if (!this.plugin.secretStorageOk) {
+			const warn = new Setting(el)
+				.setName('API key storage unavailable')
+				.setDesc(
+					"Obsidian's secret storage couldn't be used, so API keys are kept in this plugin's data.json on this machine instead of the OS keychain."
+				);
+			warn.settingEl.addClass('mh-warn');
+		}
 
 		new Setting(el).setName('Updates').setHeading();
 		const status = new Setting(el).setName(`Scuttlebutt v${version}`);
@@ -307,6 +319,15 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 			modelsKey: 'llmModels',
 			timeoutKey: 'llmTimeout',
 		});
+		const fb = this.collapsibleSection(el, 'Fallback LLM (optional)');
+		this.buildServer(fb, {
+			endpointKey: 'llmFallbackEndpoint',
+			apiKeyKey: 'llmFallbackApiKey',
+			modelKey: 'llmFallbackModel',
+			modelsKey: 'llmFallbackModels',
+			timeoutKey: 'llmFallbackTimeout',
+			heading: '',
+		});
 		new Setting(el)
 			.setName('Reasoning effort')
 			.setDesc(
@@ -367,6 +388,19 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 			(v) => {
 				s.generateTags = v;
 			}
+		);
+		this.textRow(
+			el,
+			'Default tags',
+			'Comma-separated fallback tag vocabulary, used when none of your existing vault tags fit.',
+			() => s.defaultTags.join(', '),
+			(v) => {
+				s.defaultTags = v
+					.split(',')
+					.map((t) => t.trim())
+					.filter(Boolean);
+			},
+			{ resetTo: DEFAULT_SETTINGS.defaultTags.join(', ') }
 		);
 		this.renderSummaryLanguage(
 			new Setting(el)
@@ -449,10 +483,9 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		this.toggleRow(
 			el,
 			'Capture system audio',
-			'Alternative to the device above: mix in system audio via a screen-share prompt. ' +
-				'Works on some platforms but not reliably on macOS — if no system audio is captured ' +
-				'you will be told, and recording continues with the microphone. On macOS, prefer the ' +
-				'"System audio device" option above.',
+			'Tap the device output directly (Electron loopback — WASAPI on Windows, CoreAudio on macOS), ' +
+				'no virtual cable needed; tried first, falling back to the "System audio device" above. ' +
+				'If neither works you will be told why, and recording continues with the microphone.',
 			() => s.captureSystemAudio,
 			(v) => {
 				s.captureSystemAudio = v;
@@ -531,7 +564,8 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 	// ---- server group (shared by Transcription + Summary) ----------------
 
 	private buildServer(el: HTMLElement, opts: EndpointOpts): void {
-		new Setting(el).setName('Server').setHeading();
+		const heading = opts.heading ?? 'Server';
+		if (heading) new Setting(el).setName(heading).setHeading();
 		this.renderEndpointUrl(new Setting(el).setName('Endpoint URL').setDesc('Base URL ending in /v1'), opts);
 		this.renderApiKey(
 			new Setting(el).setName('API key').setDesc('Leave empty if the server needs no auth.'),
@@ -589,7 +623,8 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		const settings = this.plugin.settings;
 		// Keys are stored in Obsidian's secret storage via the plugin, not written to
 		// settings/data.json directly. The masked field + reset behave exactly as before.
-		const which = opts.apiKeyKey === 'sttApiKey' ? 'stt' : 'llm';
+		const which =
+			opts.apiKeyKey === 'sttApiKey' ? 'stt' : opts.apiKeyKey === 'llmFallbackApiKey' ? 'llmFallback' : 'llm';
 		let keyText!: TextComponent;
 		setting
 			.addText((t) => {
@@ -615,14 +650,27 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 	}
 
 	private renderModel(setting: Setting, opts: EndpointOpts): void {
-		setting.addDropdown((d) => {
-			this.modelDropdowns.set(opts.modelKey, d);
-			this.populateModelDropdown(d, opts);
-			d.onChange(async (v) => {
-				this.plugin.settings[opts.modelKey] = v;
-				await this.plugin.saveSettings();
+		// Free-text entry beside the dropdown: some servers don't implement
+		// /models at all, and a model name should never be un-settable.
+		setting
+			.addText((t) => {
+				this.modelTextInputs.set(opts.modelKey, t);
+				t.setPlaceholder('Model name');
+				t.setValue(this.plugin.settings[opts.modelKey]);
+				t.onChange(async (v) => {
+					this.plugin.settings[opts.modelKey] = v.trim();
+					await this.plugin.saveSettings();
+				});
+			})
+			.addDropdown((d) => {
+				this.modelDropdowns.set(opts.modelKey, d);
+				this.populateModelDropdown(d, opts);
+				d.onChange(async (v) => {
+					this.plugin.settings[opts.modelKey] = v;
+					this.modelTextInputs.get(opts.modelKey)?.setValue(v);
+					await this.plugin.saveSettings();
+				});
 			});
-		});
 	}
 
 	/** Fill a model dropdown from the discovered model list (in place, no re-render). */
@@ -641,6 +689,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		settings[opts.modelKey] = value;
 		d.setValue(value);
 		d.setDisabled(false);
+		this.modelTextInputs.get(opts.modelKey)?.setValue(value);
 	}
 
 	private renderTimeout(setting: Setting, opts: EndpointOpts): void {
@@ -702,9 +751,9 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 					statusEl.setText('✓ ' + result.message);
 					statusEl.addClass('is-ok');
 				} else {
-					// Failed test: blank the dropdown, per spec.
-					settings[opts.modelsKey] = [];
-					settings[opts.modelKey] = '';
+					// Failed test: keep the saved model/list — a /models failure
+					// (e.g. 404 on servers without that route) must not unconfigure
+					// a working endpoint whose model was typed in manually.
 					statusEl.setText('✕ ' + result.message);
 					statusEl.addClass('is-err');
 				}

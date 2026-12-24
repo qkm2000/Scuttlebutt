@@ -1,7 +1,9 @@
 import { requestUrl } from 'obsidian';
 import {
 	buildMultipart,
+	chunkText,
 	errorMessage,
+	isContextLengthError,
 	isRecord,
 	joinUrl,
 	normalizeTag,
@@ -60,41 +62,76 @@ export interface TestResult {
 	models: ModelOption[];
 }
 
+/** Parse a model-list response body: OpenAI `{data:[{id}]}` or plain `{models:[...]}`. */
+function parseModelList(data: unknown): ModelOption[] {
+	let rawList: unknown[] = [];
+	if (Array.isArray(data)) rawList = data;
+	else if (isRecord(data) && Array.isArray(data.data)) rawList = data.data as unknown[];
+	else if (isRecord(data) && Array.isArray(data.models)) rawList = data.models as unknown[];
+	return rawList
+		.map((m) => {
+			const id = typeof m === 'string' ? m : isRecord(m) ? str(m.id) || str(m.name) : '';
+			return { id, name: id };
+		})
+		.filter((m) => m.id);
+}
+
 export async function testEndpoint(endpoint: string, apiKey: string): Promise<TestResult> {
 	if (!endpoint || !endpoint.trim()) {
 		return { ok: false, message: 'No endpoint URL set', models: [] };
 	}
-	try {
-		const headers: Record<string, string> = {};
-		if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-		const resp = await withTimeout(
-			requestUrl({ url: joinUrl(endpoint, 'models'), method: 'GET', headers, throw: false }),
-			TEST_TIMEOUT,
-			'Test'
-		);
-		if (resp.status < 200 || resp.status >= 300) {
-			return { ok: false, message: `HTTP ${resp.status}: ${truncate(resp.text, 120)}`, models: [] };
-		}
-		let data: unknown;
-		try {
-			data = resp.json;
-		} catch {
-			return { ok: false, message: 'Endpoint replied but not with JSON — check the URL ends in /v1', models: [] };
-		}
-		const rawList = isRecord(data) && Array.isArray(data.data) ? (data.data as unknown[]) : [];
-		const list: ModelOption[] = rawList
-			.map((m) => {
-				const id = isRecord(m) ? str(m.id) : '';
-				return { id, name: id };
-			})
-			.filter((m) => m.id);
-		if (list.length === 0) {
-			return { ok: false, message: 'Connected, but the server listed no models', models: [] };
-		}
-		return { ok: true, message: `${list.length} model${list.length === 1 ? '' : 's'} available`, models: list };
-	} catch (err) {
-		return { ok: false, message: errorMessage(err), models: [] };
+	const headers: Record<string, string> = {};
+	if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+
+	// OpenAI-style <base>/v1/models first. Some servers (the WhisperX API
+	// server) have no such route and instead expose /models/catalog at the
+	// host root — <base>/models/catalog when the configured endpoint ends
+	// in /v1. Try each in turn; the first that lists models wins.
+	const candidates = [joinUrl(endpoint, 'models')];
+	const trimmed = endpoint.replace(/\/+$/, '');
+	if (trimmed.endsWith('/v1')) {
+		const root = trimmed.slice(0, -3);
+		candidates.push(joinUrl(root, 'models/catalog'), joinUrl(root, 'models/list'));
 	}
+
+	const failures: string[] = [];
+	for (const url of candidates) {
+		try {
+			const resp = await withTimeout(
+				requestUrl({ url, method: 'GET', headers, throw: false }),
+				TEST_TIMEOUT,
+				'Test'
+			);
+			if (resp.status < 200 || resp.status >= 300) {
+				failures.push(`HTTP ${resp.status}: ${truncate(resp.text, 120)}`);
+				continue;
+			}
+			let data: unknown;
+			try {
+				data = resp.json;
+			} catch {
+				failures.push('Endpoint replied but not with JSON — check the URL ends in /v1');
+				continue;
+			}
+			const list = parseModelList(data);
+			if (list.length === 0) {
+				failures.push('Connected, but the server listed no models');
+				continue;
+			}
+			return { ok: true, message: `${list.length} model${list.length === 1 ? '' : 's'} available`, models: list };
+		} catch (err) {
+			failures.push(errorMessage(err));
+		}
+	}
+	return { ok: false, message: failures[0] ?? 'Endpoint test failed', models: [] };
+}
+
+/** One LLM endpoint configuration (primary or fallback). */
+interface LlmConfig {
+	endpoint: string;
+	apiKey: string;
+	model: string;
+	timeout: number;
 }
 
 export class AIService {
@@ -109,13 +146,30 @@ export class AIService {
 		}
 	}
 
-	private ensureLlm() {
-		if (!this.settings.llmEndpoint?.trim()) {
+	private ensureLlm(cfg: LlmConfig) {
+		if (!cfg.endpoint?.trim()) {
 			throw new Error('Summary endpoint is not set. Open Settings → Scuttlebutt.');
 		}
-		if (!this.settings.llmModel) {
+		if (!cfg.model) {
 			throw new Error('No summary model selected. Test the endpoint in Settings and pick a model.');
 		}
+	}
+
+	private primaryLlm(): LlmConfig {
+		const s = this.settings;
+		return { endpoint: s.llmEndpoint, apiKey: s.llmApiKey, model: s.llmModel, timeout: s.llmTimeout };
+	}
+
+	/** The optional fallback LLM, when both its endpoint and model are set. */
+	private fallbackLlm(): LlmConfig | null {
+		const s = this.settings;
+		if (!s.llmFallbackEndpoint?.trim() || !s.llmFallbackModel) return null;
+		return {
+			endpoint: s.llmFallbackEndpoint,
+			apiKey: s.llmFallbackApiKey,
+			model: s.llmFallbackModel,
+			timeout: s.llmFallbackTimeout,
+		};
 	}
 
 	/**
@@ -213,10 +267,10 @@ export class AIService {
 	}
 
 	/** Reasoning params + JSON headers + budget for a chat call. Shared by all chat paths. */
-	private chatEnvelope(maxTokens: number, reasoning?: ReasoningLevel) {
-		this.ensureLlm();
+	private chatEnvelope(maxTokens: number, reasoning?: ReasoningLevel, cfg: LlmConfig = this.primaryLlm()) {
+		this.ensureLlm(cfg);
 		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-		if (this.settings.llmApiKey) headers['Authorization'] = 'Bearer ' + this.settings.llmApiKey;
+		if (cfg.apiKey) headers['Authorization'] = 'Bearer ' + cfg.apiKey;
 		// Reasoning models (e.g. Qwen3) emit a <think> block that eats the token budget.
 		// `reasoningParams` disables thinking when off, and otherwise reserves headroom so
 		// the reasoning never starves the answer — critical for the tiny title/tag budgets.
@@ -225,7 +279,14 @@ export class AIService {
 			reasoning ?? this.settings.reasoningEffort ?? 'off',
 			this.settings.reasoningBudgets
 		);
-		return { url: joinUrl(this.settings.llmEndpoint, 'chat/completions'), headers, params, maxTokens: maxTokens + headroom };
+		return {
+			url: joinUrl(cfg.endpoint, 'chat/completions'),
+			headers,
+			params,
+			maxTokens: maxTokens + headroom,
+			model: cfg.model,
+			timeoutMs: safeTimeoutMs(cfg.timeout),
+		};
 	}
 
 	/** One-shot chat completion. Returns the raw answer content and any separate reasoning. */
@@ -235,14 +296,15 @@ export class AIService {
 		maxTokens: number,
 		temperature: number,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
+		reasoning?: ReasoningLevel,
+		cfg?: LlmConfig
 	): Promise<{ content: string; reasoning: string }> {
-		const env = this.chatEnvelope(maxTokens, reasoning);
+		const env = this.chatEnvelope(maxTokens, reasoning, cfg);
 		const resp = await this.request(
 			env.url,
 			env.headers,
 			JSON.stringify({
-				model: this.settings.llmModel,
+				model: env.model,
 				messages: [
 					{ role: 'system', content: system },
 					{ role: 'user', content: user },
@@ -251,7 +313,7 @@ export class AIService {
 				temperature,
 				...env.params,
 			}),
-			safeTimeoutMs(this.settings.llmTimeout),
+			env.timeoutMs,
 			'Summary',
 			signal
 		);
@@ -278,9 +340,10 @@ export class AIService {
 		maxTokens: number,
 		temperature: number,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
+		reasoning?: ReasoningLevel,
+		cfg?: LlmConfig
 	): Promise<string> {
-		const raw = await this.chatRaw(system, user, maxTokens, temperature, signal, reasoning);
+		const raw = await this.chatRaw(system, user, maxTokens, temperature, signal, reasoning, cfg);
 		return stripThink(raw.content);
 	}
 
@@ -297,9 +360,10 @@ export class AIService {
 		temperature: number,
 		onDelta: (answer: string, reasoning: string) => void,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
+		reasoning?: ReasoningLevel,
+		cfg?: LlmConfig
 	): Promise<{ answer: string; reasoning: string }> {
-		const env = this.chatEnvelope(maxTokens, reasoning);
+		const env = this.chatEnvelope(maxTokens, reasoning, cfg);
 		const headers = { ...env.headers, Accept: 'text/event-stream' };
 		const controller = new AbortController();
 		const onExternalAbort = () => controller.abort();
@@ -307,7 +371,7 @@ export class AIService {
 			if (signal.aborted) controller.abort();
 			else signal.addEventListener('abort', onExternalAbort, { once: true });
 		}
-		const timeoutMs = safeTimeoutMs(this.settings.llmTimeout);
+		const timeoutMs = env.timeoutMs;
 		let timedOut = false;
 		// Idle timeout: reset on every chunk so a healthy (but slow) stream is never cut;
 		// only a genuine stall — no token for the whole window — aborts it.
@@ -337,7 +401,7 @@ export class AIService {
 				method: 'POST',
 				headers,
 				body: JSON.stringify({
-					model: this.settings.llmModel,
+					model: env.model,
 					messages: [
 						{ role: 'system', content: system },
 						{ role: 'user', content: user },
@@ -413,51 +477,117 @@ export class AIService {
 			/** When given, stream the summary and call this as tokens arrive. */
 			onDelta?: (answer: string, reasoning: string) => void;
 		} = {}
-	): Promise<{ summary: string; reasoning: string }> {
+	): Promise<{ summary: string; reasoning: string; warnings: string[] }> {
 		const system = this.settings.summaryPrompt.replace(/\{\{\s*language\s*\}\}/g, this.settings.language || 'English');
-		const parts: string[] = [];
-		parts.push('# Context');
-		parts.push(`Current date: ${todayStamp(new Date())}`);
-		if (input.participants.trim()) parts.push(`Participants: ${input.participants.trim()}`);
+		const warnings: string[] = [];
 
-		if (input.contextDocs.length > 0) {
-			parts.push('\n# Reference Notes');
-			for (const doc of input.contextDocs) {
-				parts.push(`\n## ${doc.path}\n${doc.content.trim()}`);
+		// Cap each context doc so reference notes can't blow the context window
+		// on their own; the transcript itself is handled by fallback/chunking below.
+		const CONTEXT_DOC_MAX_CHARS = 12000;
+		const docs = input.contextDocs.map((doc) => {
+			if (doc.content.length <= CONTEXT_DOC_MAX_CHARS) return doc;
+			warnings.push(`Context note truncated for length: ${doc.path}`);
+			return { path: doc.path, content: doc.content.slice(0, CONTEXT_DOC_MAX_CHARS) + '\n[truncated for length]' };
+		});
+
+		const buildUser = (transcript: string): string => {
+			const parts: string[] = [];
+			parts.push('# Context');
+			parts.push(`Current date: ${todayStamp(new Date())}`);
+			if (input.participants.trim()) parts.push(`Participants: ${input.participants.trim()}`);
+			if (docs.length > 0) {
+				parts.push('\n# Reference Notes');
+				for (const doc of docs) parts.push(`\n## ${doc.path}\n${doc.content.trim()}`);
 			}
-		}
-		if (input.memo.trim()) {
-			parts.push('\n# Meeting Notes (Memo)');
-			parts.push(input.memo.trim());
-		}
-		parts.push('\n# Transcript');
-		parts.push(input.transcript.trim() || '(empty)');
-		const user = parts.join('\n');
+			if (input.memo.trim()) {
+				parts.push('\n# Meeting Notes (Memo)');
+				parts.push(input.memo.trim());
+			}
+			parts.push('\n# Transcript');
+			parts.push(transcript.trim() || '(empty)');
+			return parts.join('\n');
+		};
 
-		if (opts.onDelta) {
-			try {
-				const r = await this.chatStream(
-					system,
-					user,
-					this.settings.summaryMaxTokens,
+		/** One full-prompt attempt against a config (streaming when asked, else one-shot). */
+		const runOnce = async (cfg: LlmConfig, user: string): Promise<{ summary: string; reasoning: string }> => {
+			if (opts.onDelta) {
+				try {
+					const r = await this.chatStream(
+						system,
+						user,
+						this.settings.summaryMaxTokens,
+						0.3,
+						opts.onDelta,
+						opts.signal,
+						opts.reasoning,
+						cfg
+					);
+					return { summary: stripCodeFences(r.answer), reasoning: r.reasoning };
+				} catch (err) {
+					// A cancel or timeout is terminal; anything else (e.g. a server without CORS
+					// that can't stream over fetch) falls back to a one-shot request.
+					if ((err instanceof Error && err.name === 'AbortError') || opts.signal?.aborted) throw err;
+					if (/timed out/i.test(errorMessage(err))) throw err;
+					console.warn('Scuttlebutt: streaming failed, falling back to a one-shot request', err);
+				}
+			}
+			const raw = await this.chatRaw(system, user, this.settings.summaryMaxTokens, 0.3, opts.signal, opts.reasoning, cfg);
+			const split = splitReasoning(raw.content);
+			const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
+			return { summary: stripCodeFences(split.answer), reasoning };
+		};
+
+		/** Map-reduce: summarize transcript sections, then combine into the final summary. */
+		const chunked = async (cfg: LlmConfig): Promise<{ summary: string; reasoning: string }> => {
+			const CHUNK_CHARS = 8000; // ~2k tokens — fits small local contexts with headroom
+			const chunks = chunkText(input.transcript, CHUNK_CHARS);
+			const partials: string[] = [];
+			for (const [i, chunk] of chunks.entries()) {
+				const out = await this.chat(
+					system + '\n\nSummarize only this section of the meeting faithfully and concisely (bullet points). Do not invent content.',
+					`Section ${i + 1} of ${chunks.length}:\n\n${chunk}`,
+					1024,
 					0.3,
-					opts.onDelta,
 					opts.signal,
-					opts.reasoning
+					opts.reasoning,
+					cfg
 				);
-				return { summary: stripCodeFences(r.answer), reasoning: r.reasoning };
-			} catch (err) {
-				// A cancel or timeout is terminal; anything else (e.g. a server without CORS
-				// that can't stream over fetch) falls back to a one-shot request.
-				if ((err instanceof Error && err.name === 'AbortError') || opts.signal?.aborted) throw err;
-				if (/timed out/i.test(errorMessage(err))) throw err;
-				console.warn('Scuttlebutt: streaming failed, falling back to a one-shot request', err);
+				partials.push(out);
 			}
+			return runOnce(cfg, buildUser(partials.join('\n\n')));
+		};
+
+		const primary = this.primaryLlm();
+		try {
+			const r = await runOnce(primary, buildUser(input.transcript));
+			return { ...r, warnings };
+		} catch (err) {
+			if (opts.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+			if (!isContextLengthError(errorMessage(err))) throw err;
+
+			// Too long for the primary model: try the fallback LLM, then chunking.
+			warnings.push('Primary model context too small for this transcript — trying fallback.');
+			const fb = this.fallbackLlm();
+			if (fb) {
+				try {
+					const r = await runOnce(fb, buildUser(input.transcript));
+					warnings.push('Summarized with the fallback LLM.');
+					return { ...r, warnings };
+				} catch (fbErr) {
+					if (opts.signal?.aborted || (fbErr instanceof Error && fbErr.name === 'AbortError')) throw fbErr;
+					if (isContextLengthError(errorMessage(fbErr))) {
+						warnings.push('Fallback model context also too small — summarizing in sections.');
+						const r = await chunked(fb);
+						return { ...r, warnings };
+					}
+					warnings.push(`Fallback LLM failed (${errorMessage(fbErr)}) — summarizing in sections with the primary model.`);
+				}
+			} else {
+				warnings.push('No fallback LLM configured — summarizing in sections.');
+			}
+			const r = await chunked(primary);
+			return { ...r, warnings };
 		}
-		const raw = await this.chatRaw(system, user, this.settings.summaryMaxTokens, 0.3, opts.signal, opts.reasoning);
-		const split = splitReasoning(raw.content);
-		const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
-		return { summary: stripCodeFences(split.answer), reasoning };
 	}
 
 	async generateTitle(content: string, signal?: AbortSignal, reasoning?: ReasoningLevel): Promise<string> {

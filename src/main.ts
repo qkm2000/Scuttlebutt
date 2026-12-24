@@ -17,6 +17,7 @@ import {
 	calloutBlock,
 	DEFAULT_REASONING_BUDGETS,
 	errorMessage,
+	extensionForMime,
 	formatDuration,
 	isNewerVersion,
 	isRecord,
@@ -46,6 +47,7 @@ import { ScuttlebuttSettingTab } from './settings-tab';
 // API keys live in Obsidian's secret storage (OS keychain), not data.json.
 const STT_KEY_ID = 'scuttlebutt-stt-api-key';
 const LLM_KEY_ID = 'scuttlebutt-llm-api-key';
+const LLM_FALLBACK_KEY_ID = 'scuttlebutt-llm-fallback-api-key';
 
 export default class ScuttlebuttPlugin extends Plugin {
 	declare settings: ScuttlebuttSettings;
@@ -59,8 +61,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 	private activeController: AbortController | null = null;
 	private startingRecording = false;
 	// Cleared if secret storage is unavailable, so we fall back to keeping the keys
-	// in data.json rather than losing them.
-	private secretStorageOk = true;
+	// in data.json rather than losing them. Read by the settings tab to warn.
+	secretStorageOk = true;
 
 	/** True while a transcription, summary, or save is running. */
 	isBusy(): boolean {
@@ -157,6 +159,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 		};
 		this.settings.sttApiKey = loadKey(STT_KEY_ID, this.settings.sttApiKey);
 		this.settings.llmApiKey = loadKey(LLM_KEY_ID, this.settings.llmApiKey);
+		this.settings.llmFallbackApiKey = loadKey(LLM_FALLBACK_KEY_ID, this.settings.llmFallbackApiKey);
 		this.ai = new AIService(this.settings);
 		// Re-save once after a migration so the plaintext key is scrubbed from data.json.
 		if (migrated && this.secretStorageOk) await this.saveSettings();
@@ -169,15 +172,16 @@ export default class ScuttlebuttPlugin extends Plugin {
 		// API keys are blanked before persisting so they never touch data.json (unless secret
 		// storage is unavailable, in which case we keep them to avoid data loss).
 		const data: ScuttlebuttSettings = this.secretStorageOk
-			? { ...this.settings, sttApiKey: '', llmApiKey: '' }
+			? { ...this.settings, sttApiKey: '', llmApiKey: '', llmFallbackApiKey: '' }
 			: this.settings;
 		await this.saveData(data);
 	}
 
 	/** Store an API key in secret storage and mirror it into the in-memory settings. */
-	setApiKey(which: 'stt' | 'llm', value: string): void {
-		const id = which === 'stt' ? STT_KEY_ID : LLM_KEY_ID;
+	setApiKey(which: 'stt' | 'llm' | 'llmFallback', value: string): void {
+		const id = which === 'stt' ? STT_KEY_ID : which === 'llmFallback' ? LLM_FALLBACK_KEY_ID : LLM_KEY_ID;
 		if (which === 'stt') this.settings.sttApiKey = value;
+		else if (which === 'llmFallback') this.settings.llmFallbackApiKey = value;
 		else this.settings.llmApiKey = value;
 		try {
 			this.app.secretStorage.setSecret(id, value);
@@ -298,6 +302,11 @@ export default class ScuttlebuttPlugin extends Plugin {
 		this.session.progressPct = pct;
 	}
 
+	/** Record a non-fatal degradation in the sidebar (deduped); survives until the next session. */
+	private addWarning(text: string): void {
+		if (!this.session.warnings.includes(text)) this.session.warnings.push(text);
+	}
+
 	// ---- recording -------------------------------------------------------
 
 	async toggleRecording(): Promise<void> {
@@ -322,7 +331,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 				return;
 			}
 		}
-		let result: { systemAudio: boolean };
+		let result: Awaited<ReturnType<MeetingRecorder['start']>>;
 		try {
 			result = await this.recorder.start({
 				inputDeviceId: this.settings.inputDeviceId,
@@ -333,15 +342,13 @@ export default class ScuttlebuttPlugin extends Plugin {
 			new Notice('Microphone access failed: ' + errorMessage(err));
 			return;
 		}
-		if ((this.settings.systemAudioDeviceId || this.settings.captureSystemAudio) && !result.systemAudio) {
-			new Notice(
-				'System audio could not be captured — recording microphone only. ' +
-					'On macOS, install a loopback device (e.g. BlackHole) and pick it as the ' +
-					'System audio device in Settings → Capture.',
-				8000
-			);
-		}
 		this.session = this.freshSession();
+		// One consolidated notice now; the same text stays in the sidebar banner.
+		if (result.degraded.length > 0) {
+			const lines = result.degraded.map((d) => `${d.source}: ${d.reason}. ${d.hint}`);
+			for (const line of lines) this.addWarning(line);
+			new Notice('Recording microphone only — ' + lines.join(' '), 10000);
+		}
 		this.session.activeMs = 0;
 		this.session.segmentStartedAt = Date.now();
 		this.session.paused = false;
@@ -373,7 +380,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 		}
 		this.session.audioData = await blob.arrayBuffer();
 		this.session.audioMime = this.recorder.getMimeType();
-		this.session.audioName = `recording ${todayStamp(new Date())} ${formatDuration(this.session.elapsedMs)}.webm`;
+		this.session.audioName = `recording ${todayStamp(new Date())} ${formatDuration(this.session.elapsedMs)}.${extensionForMime(this.session.audioMime)}`;
 		this.session.audioSourcePath = null;
 		this.setStatus('recorded');
 		this.refreshViews();
@@ -517,6 +524,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 				// is worth retrying flat.
 				if (controller.signal.aborted || !wantSpeakers) throw diarErr;
 				fellBack = true;
+				this.addWarning('Speaker identification failed — transcribing without speaker labels.');
 				new Notice('Speaker identification failed — transcribing without speaker labels.');
 				this.setProgress('Retrying without speaker identification…', 30);
 				this.refreshViews();
@@ -542,6 +550,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 		// transcript doesn't look like the feature is broken. (Skip if we already fell
 		// back above, which explained the flat result.)
 		if (wantSpeakers && !fellBack && !result.hasSpeakers) {
+			this.addWarning('This endpoint returned no speaker labels — saved as a flat transcript. It may not support speaker identification.');
 			new Notice('This endpoint returned no speaker labels — saved as a flat transcript. It may not support speaker identification.');
 		}
 		if (!s.transcript.trim()) {
@@ -649,6 +658,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 				);
 				s.summary = result.summary;
 				s.reasoning = result.reasoning;
+				for (const w of result.warnings) this.addWarning(w);
 			} catch (err) {
 				if (controller.signal.aborted) {
 					this.finishCancelled();
@@ -677,6 +687,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 						return;
 					}
 					console.warn('Scuttlebutt: title generation failed', err);
+					this.addWarning('Title generation failed — a default title will be used.');
 				}
 			}
 			if (this.settings.generateTags && s.tags.length === 0) {
@@ -688,6 +699,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 						return;
 					}
 					console.warn('Scuttlebutt: tag generation failed', err);
+					this.addWarning('Tag generation failed — add tags manually before saving.');
 				}
 			}
 
@@ -737,9 +749,11 @@ export default class ScuttlebuttPlugin extends Plugin {
 				try {
 					docs.push({ path, content: await this.app.vault.cachedRead(file) });
 				} catch {
+					this.addWarning(`Could not read context file: ${path}`);
 					new Notice(`Could not read context file: ${path}`);
 				}
 			} else {
+				this.addWarning(`Context file missing, skipped: ${path}`);
 				new Notice(`Context file missing, skipped: ${path}`);
 			}
 		}
@@ -779,7 +793,10 @@ export default class ScuttlebuttPlugin extends Plugin {
 		try {
 			let audioLink: string | null = s.audioSourcePath;
 			if (this.settings.saveAudio && s.audioData && !s.audioSourcePath) {
-				audioLink = await this.saveAudioFile();
+				// Copy once and remember where it landed; re-saves reuse that file
+				// instead of duplicating the audio under a new name every time.
+				if (!s.savedAudioPath) s.savedAudioPath = await this.saveAudioFile();
+				audioLink = s.savedAudioPath;
 			}
 
 			const replacePath = mode === 'replace' ? s.savedNotePath : null;
@@ -806,7 +823,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 	private async saveAudioFile(): Promise<string> {
 		const s = this.session;
 		await this.ensureFolder(this.settings.audioFolder);
-		const ext = (s.audioName.split('.').pop() || 'webm').toLowerCase();
+		const ext = extensionForMime(s.audioMime);
 		const base = sanitizeFileName(`${todayStamp(new Date())} ${s.title || 'recording'}`);
 		const path = await this.uniquePath(this.settings.audioFolder, base, ext);
 		await this.app.vault.createBinary(path, s.audioData!);

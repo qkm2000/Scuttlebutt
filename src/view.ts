@@ -89,6 +89,7 @@ export class ScuttlebuttView extends ItemView {
 		root.addClass('mh-root');
 
 		this.renderHeader(root);
+		this.renderWarnings(root);
 		this.renderCapture(root);
 
 		const s = this.s;
@@ -107,6 +108,17 @@ export class ScuttlebuttView extends ItemView {
 		if (s.status === 'recording') this.startTimer();
 	}
 
+	/** Persistent non-fatal degradations (system-audio fallback, title failure, …). */
+	private renderWarnings(root: HTMLElement): void {
+		const warnings = this.s.warnings;
+		if (!warnings || warnings.length === 0) return;
+		const box = root.createDiv('mh-warnings');
+		const icon = box.createSpan('mh-warnings-icon');
+		setIcon(icon, 'alert-triangle');
+		const list = box.createDiv('mh-warnings-list');
+		for (const w of warnings) list.createDiv({ text: w });
+	}
+
 	private renderHeader(root: HTMLElement): void {
 		const header = root.createDiv('mh-header');
 		const brand = header.createDiv('mh-brand');
@@ -114,8 +126,17 @@ export class ScuttlebuttView extends ItemView {
 		brand.createSpan({ text: 'Scuttlebutt', cls: 'mh-brand-title' });
 
 		const pill = header.createDiv({ cls: ['mh-pill', `mh-pill-${this.statusTone()}`] });
-		pill.createSpan('mh-pill-dot');
+		if (this.isAwaiting()) {
+			setIcon(pill.createSpan('mh-spinner'), 'loader-circle');
+		} else {
+			pill.createSpan('mh-pill-dot');
+		}
 		pill.createSpan({ text: this.statusLabel() });
+	}
+
+	/** True while a server response is outstanding (transcribing/summarizing). */
+	private isAwaiting(): boolean {
+		return this.s.status === 'transcribing' || this.s.status === 'summarizing';
 	}
 
 	private statusTone(): string {
@@ -685,7 +706,9 @@ export class ScuttlebuttView extends ItemView {
 			fill.style.width = Math.max(4, Math.min(100, s.progressPct)) + '%';
 			if (s.progressPct < 100) fill.addClass('is-animated');
 			const row = wrap.createDiv('mh-progress-row');
-			row.createDiv({ cls: 'mh-progress-label', text: s.progressLabel });
+			const label = row.createDiv('mh-progress-label');
+			if (this.isAwaiting()) setIcon(label.createSpan('mh-spinner'), 'loader-circle');
+			label.createSpan({ text: s.progressLabel });
 			if (s.status === 'transcribing' || s.status === 'summarizing') {
 				const cancel = row.createEl('button', { cls: 'mh-cancel-btn', text: 'Cancel' });
 				cancel.onclick = () => this.plugin.cancelActive();

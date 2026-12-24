@@ -24,7 +24,7 @@ record | import  →  transcribe  →  summarize (+ title + tags)  →  review i
 - **Summarize** via any OpenAI-compatible chat endpoint. Uses anarlog's summary format (h1 sections, 3+ concrete bullets, decisions & action items).
 - **Context files** — pick any vault notes (agenda, prior meetings) to steer the summary.
 - **Review** everything in the sidebar: edit the summary, transcript, memo, title, and tags before saving.
-- **Save** a single note: frontmatter (`title`, `date`, `tags`, `participants`, `audio`), the summary, and the transcript/memo tucked into collapsible callouts.
+- **Save** a single note: frontmatter (`date created`, plus `tags`/`participants` when set), an embed of the saved audio, the summary, and the transcript/memo tucked into collapsible callouts.
 
 ## Elegant, anarlog-style output
 
@@ -46,8 +46,8 @@ Then enable it in **Settings → Community plugins → Scuttlebutt**, and click 
 
 Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure it blanks out.
 
-- **Transcription** — your Whisper/vLLM server, e.g. `http://localhost:8000/v1`
-- **Summary** — your LLM/vLLM server, e.g. `http://localhost:8001/v1`
+- **Transcription** — your Whisper/vLLM server, e.g. `http://localhost:8000/v1`. For speaker diarization use a WhisperX server (e.g. [Nyralei/whisperx-api-server](https://github.com/Nyralei/whisperx-api-server) via Docker) and turn on **Identify speakers** (the default for new installs); it must honour `diarize=true` + `response_format=verbose_json` and return per-segment `speaker` labels. The model field accepts a typed name, so servers without a `/v1/models` route still work.
+- **Summary** — your LLM/vLLM server, e.g. `http://localhost:8001/v1`. An optional **fallback LLM** can be configured: if the primary model rejects a transcript as too long for its context, Scuttlebutt retries the fallback before summarizing in sections.
 
 Other options: input device (see below), spoken/summary language, auto-summarize, title & tag suggestion, output folders, save-audio, and the summary system prompt (with a reset-to-default button).
 
@@ -75,7 +75,7 @@ CI verifies the tag matches `manifest.json`, runs the tests, builds, attests the
 
 ## Notes on system audio
 
-Scuttlebutt runs as an Obsidian plugin (JavaScript in Electron), so it's limited to the browser's `getUserMedia` / `getDisplayMedia` APIs. On macOS those **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), create an Aggregate Device that includes it, and select that device under **Settings → Capture → Input device**. When "Capture system audio" yields no track, Scuttlebutt tells you and continues with the microphone.
+Scuttlebutt runs as an Obsidian plugin (JavaScript in Electron). With **Capture system audio** enabled it taps the device output via Electron's display-media loopback (WASAPI on Windows, CoreAudio on macOS) — no virtual cable needed, and no per-app isolation (the whole output device is captured, unlike native apps such as anarlog with Core Audio process taps). If loopback is unavailable, fall back to a loopback **input** device: select it under **Settings → Capture → System audio device** (macOS: [BlackHole](https://existential.audio/blackhole/) in an Aggregate Device; Windows: VB-CABLE output or Stereo Mix). When system audio can't be captured either way, Scuttlebutt tells you why (in the sidebar and a notice) and continues with the microphone.
 
 ## Data & privacy
 

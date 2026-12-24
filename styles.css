@@ -805,9 +805,18 @@
 }
 
 .mh-progress-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-muted);
 }
+
+/* spinning loader shown while a server response is outstanding */
+.mh-spinner { display: inline-flex; align-items: center; flex: 0 0 auto; }
+.mh-spinner svg { width: 13px; height: 13px; animation: mh-spin 1s linear infinite; }
+
+@keyframes mh-spin { to { transform: rotate(360deg); } }
 
 .mh-cancel-btn {
 	flex: 0 0 auto;
@@ -842,6 +851,25 @@
 
 .mh-error-icon { display: inline-flex; flex: 0 0 auto; margin-top: 1px; }
 .mh-error-icon svg { width: 14px; height: 14px; }
+
+/* non-fatal degradations for the current session (amber tint, cf. .mh-error) */
+.mh-warnings {
+	display: flex;
+	align-items: flex-start;
+	gap: 7px;
+	padding: 9px 10px;
+	margin-bottom: 10px;
+	border-radius: 8px;
+	background: rgba(217, 130, 43, 0.1);
+	border: 1px solid rgba(217, 130, 43, 0.3);
+	color: var(--text-warning, #d9822b);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.45;
+}
+
+.mh-warnings-icon { display: inline-flex; flex: 0 0 auto; margin-top: 1px; }
+.mh-warnings-icon svg { width: 14px; height: 14px; }
+.mh-warnings-list { display: flex; flex-direction: column; gap: 4px; }
 
 /* ---- settings ---------------------------------------------------------- */
 
