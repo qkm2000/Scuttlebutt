@@ -53,13 +53,20 @@ export function sanitizeTitle(raw: string): string {
 
 /** Make a string safe as a file name (no path separators or reserved chars). */
 export function sanitizeFileName(raw: string): string {
-	return (
-		raw
-			.replace(/[\\/:*?"<>|#^[\]]/g, '')
-			.replace(/\s+/g, ' ')
-			.trim()
-			.slice(0, 120) || 'Meeting'
-	);
+	const clean = raw
+		.replace(/[\\/:*?"<>|#^[\]]/g, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	// Many file systems allow 255 bytes, not characters. The rest is room for a suffix and extension.
+	const encoder = new TextEncoder();
+	let name = '';
+	let bytes = 0;
+	for (const char of clean) {
+		bytes += encoder.encode(char).length;
+		if (name.length + char.length > 120 || bytes > 200) break;
+		name += char;
+	}
+	return name.trim() || 'Meeting';
 }
 
 /**
@@ -362,24 +369,40 @@ export function calloutBlock(type: string, title: string, content: string, colla
 	return `${head}\n${body}`;
 }
 
+/** Indexes of the `# ` headings in `lines`. A `# ` inside a code block is a comment, not a heading. */
+function topHeadings(lines: string[]): number[] {
+	const found: number[] = [];
+	let fence = ''; // the marker that opened the current code block
+	lines.forEach((line, i) => {
+		const [, marker, rest] = /^\s*(`{3,}|~{3,})(.*)/.exec(line) ?? [];
+		if (fence) {
+			// Closed by the same character, at least as many of them, and nothing after.
+			if (marker?.startsWith(fence) && !rest.trim()) fence = '';
+		} else if (marker && !(marker[0] === '`' && rest.includes('`'))) {
+			fence = marker;
+		} else if (/^#\s+/.test(line)) {
+			found.push(i);
+		}
+	});
+	return found;
+}
+
 /**
  * Give the summary exactly one top-level heading: `headingText` (the meeting
- * title). If the model emitted its own H1, it's replaced; otherwise one is
- * prepended above the overview. Any *other* H1s in the body are demoted to H2,
- * so there's a single title heading and every section stays `##` or smaller.
+ * title). A lone H1 at the top is the model's own title and is replaced. Otherwise
+ * the title is prepended and every other H1 is demoted to H2, so no section
+ * heading is lost and every section stays `##` or smaller.
  */
 export function structureSummary(summary: string, headingText: string): string {
 	const lines = summary.replace(/^\s+/, '').split('\n');
-	let i = 0;
-	while (i < lines.length && lines[i].trim() === '') i++;
-	if (i < lines.length && /^#\s+/.test(lines[i])) {
-		lines[i] = `# ${headingText}`;
-	} else {
-		lines.splice(i, 0, `# ${headingText}`, '');
-	}
-	for (let j = i + 1; j < lines.length; j++) {
-		if (/^#\s+/.test(lines[j])) lines[j] = '#' + lines[j];
-	}
+	const headings = topHeadings(lines);
+	const title = `# ${headingText}`;
+	// The title itself at the top is kept even among others, so it isn't written twice.
+	const hasTitle = headings[0] === 0 && (headings.length === 1 || lines[0].trim() === title);
+	if (hasTitle) headings.shift();
+	for (const i of headings) lines[i] = '#' + lines[i];
+	if (hasTitle) lines[0] = title;
+	else lines.unshift(title, '');
 	return lines.join('\n').trim();
 }
 
@@ -435,8 +458,10 @@ export function buildMultipart(
 	for (const [key, value] of Object.entries(fields)) {
 		push(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`);
 	}
+	// Escaped as browsers do, or a quote in the name would end it early.
+	const filename = file.filename.replace(/["\r\n]/g, (c) => (c === '"' ? '%22' : c === '\r' ? '%0D' : '%0A'));
 	push(
-		`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${file.filename}"\r\n` +
+		`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${filename}"\r\n` +
 			`Content-Type: ${file.type}\r\n\r\n`
 	);
 	chunks.push(new Uint8Array(file.data));
