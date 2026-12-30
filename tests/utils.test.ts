@@ -107,12 +107,12 @@ test('reasoningParams disables thinking when off and reserves headroom otherwise
 	const off = reasoningParams('off');
 	assert.equal(off.headroom, 0);
 	assert.deepEqual(off.params, { chat_template_kwargs: { enable_thinking: false } });
-	assert.equal((off.params as any).reasoning_effort, undefined);
+	assert.ok(!('reasoning_effort' in off.params));
 
 	const high = reasoningParams('high');
 	assert.equal(high.headroom, 8192);
-	assert.equal((high.params as any).reasoning_effort, 'high');
-	assert.deepEqual((high.params as any).chat_template_kwargs, { enable_thinking: true });
+	assert.equal(high.params.reasoning_effort, 'high');
+	assert.deepEqual(high.params.chat_template_kwargs, { enable_thinking: true });
 
 	// Headroom scales with the effort ladder.
 	assert.ok(reasoningParams('low').headroom < reasoningParams('max').headroom);
@@ -271,4 +271,15 @@ test('isNewerVersion returns false for malformed versions (never nags)', () => {
 	assert.equal(isNewerVersion('latest', '1.2.0'), false);
 	assert.equal(isNewerVersion('1.2.x', '1.2.0'), false);
 	assert.equal(isNewerVersion('', '1.2.0'), false);
+});
+
+test('tags keep other scripts and emoji; numbers alone are not tags', () => {
+	assert.equal(normalizeTag('#Réunion équipe'), 'Réunion-équipe');
+	assert.equal(normalizeTag('会议/计划'), '会议/计划');
+	assert.equal(normalizeTag('हिन्दी'), 'हिन्दी');
+	assert.equal(normalizeTag('launch 🚀'), 'launch-🚀');
+	assert.equal(normalizeTag('👩‍💻'), '👩‍💻');
+	assert.equal(normalizeTag('2026'), '');
+	assert.equal(normalizeTag('y2026'), 'y2026');
+	assert.equal(normalizeTag('a#b.c!'), 'abc');
 });

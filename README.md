@@ -55,10 +55,20 @@ Other options: input device (see below), spoken/summary language, auto-summarize
 
 ```bash
 npm run build     # bundle the plugin to ./main.js
-npm test          # run the unit tests (Node's built-in test runner)
+npm test          # run the tests (Node's built-in test runner)
+npm run typecheck # src, then the tests (tsconfig.test.json)
+npm run lint
 ```
 
-The pure logic (file naming, tag/transcript parsing, multipart encoding, …) lives in `src/utils.ts` and is covered by `tests/utils.test.ts`. Obsidian- and DOM-dependent code lives in `src/main.ts`.
+The pure logic lives in three modules:
+
+- `src/utils.ts` - file naming, tag and transcript parsing, multipart encoding and the like.
+- `src/webm.ts` - writes the length into a finished WebM recording, which `MediaRecorder` leaves out.
+- `src/session-guard.ts` - decides whether replacing the current meeting would lose work.
+
+`src/recovery.ts` keeps a copy of each recording in IndexedDB until its note is saved. Obsidian- and DOM-dependent code lives mainly in `src/main.ts`, `src/view.ts`, `src/recorder.ts` and `src/settings-tab.ts`.
+
+The tests include plugin-level ones that run the shipped plugin, sidebar and recorder against a stub of the Obsidian API (`tests/stubs/obsidian.ts`) and a fake microphone, vault and AI server (`tests/harness.ts`). The two recovery stores share one contract test, using `fake-indexeddb`. They do not replace a check in real Obsidian.
 
 ### Releasing
 

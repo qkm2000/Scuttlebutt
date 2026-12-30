@@ -1,6 +1,7 @@
 // Fake browser and vault around the real plugin, for the tests.
 import ScuttlebuttPlugin from '../src/main';
 import type { RecordingMeta, RecoveryStore, StoredRecording } from '../src/recovery';
+import { ScuttlebuttView } from '../src/view';
 import { modals, notices, TFile, FakeEl } from './stubs/obsidian';
 
 // ---- browser ---------------------------------------------------------------
@@ -218,6 +219,9 @@ type Summary = { summary: string; reasoning: string; truncated?: boolean };
 interface Call<T> extends Deferred<T> {
 	signal: AbortSignal;
 	onDelta?: (answer: string, reasoning: string) => void;
+	/** The run options the request was made with. */
+	diarize?: boolean;
+	reasoning?: string;
 }
 
 /** Every request stays pending until the test settles it; aborting rejects it. */
@@ -232,12 +236,16 @@ export class FakeAI {
 		into.push(call);
 		return call.promise;
 	}
-	transcribe(_d: unknown, _n: unknown, _m: unknown, _s: unknown, signal: AbortSignal) {
-		return this.call(this.transcriptions, signal);
+	transcribe(_d: unknown, _n: unknown, _m: unknown, diarize: boolean, signal: AbortSignal) {
+		const p = this.call(this.transcriptions, signal);
+		this.transcriptions[this.transcriptions.length - 1].diarize = diarize;
+		return p;
 	}
-	summarize(_input: unknown, opts: { signal: AbortSignal; onDelta?: Call<Summary>['onDelta'] }) {
+	summarize(_input: unknown, opts: { signal: AbortSignal; reasoning?: string; onDelta?: Call<Summary>['onDelta'] }) {
 		const p = this.call(this.summaries, opts.signal);
-		this.summaries[this.summaries.length - 1].onDelta = opts.onDelta;
+		const call = this.summaries[this.summaries.length - 1];
+		call.onDelta = opts.onDelta;
+		call.reasoning = opts.reasoning;
 		return p;
 	}
 	generateTitle(_basis: unknown, signal: AbortSignal): Promise<string> {
@@ -319,3 +327,38 @@ export function click(label: string): void {
 }
 
 export const text = (data: ArrayBuffer | null): string => new TextDecoder().decode(data ?? new ArrayBuffer(0));
+
+// ---- meetings and views ----------------------------------------------------
+
+/** An audio file picked from disk. */
+export const disk = (name = 'clip.mp3') =>
+	({ name, type: 'audio/mpeg', arrayBuffer: async () => new TextEncoder().encode('new clip').buffer }) as unknown as File;
+
+/** A reviewed meeting that has not been saved, with its text exactly as generated. */
+export function reviewed({ plugin }: Env) {
+	const s = plugin.session;
+	s.status = 'ready';
+	s.audioData = new ArrayBuffer(3);
+	s.audioRecorded = true;
+	s.audioName = 'recording.webm';
+	s.transcript = s.generatedTranscript = 'old transcript';
+	s.summary = s.generatedSummary = 'old summary';
+	return s;
+}
+
+/** Put a real sidebar view on the plugin. */
+export function openView({ plugin }: Env) {
+	const view = new ScuttlebuttView({} as never, plugin);
+	(view as unknown as { app: unknown }).app = plugin.app;
+	plugin.app.workspace.getLeavesOfType = () => [{ view } as never];
+	view.render();
+	return { view, root: view.contentEl as unknown as FakeEl };
+}
+
+export const textarea = (root: FakeEl) => root.all((e) => e.tag === 'textarea')[0];
+
+/** The button carrying this label, as text, child text or aria-label. */
+export const button = (root: FakeEl, label: string) =>
+	root.all(
+		(e) => e.tag === 'button' && (e.attrs['aria-label'] === label || e.all((c) => c.text === label).length > 0)
+	)[0];

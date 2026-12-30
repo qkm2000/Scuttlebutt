@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { click, FakeRecorder, FakeStream, media, MemoryStore, record, settle, setup, text } from './harness';
+import { click, Deferred, FakeRecorder, FakeStream, media, MemoryStore, record, settle, reviewed, setup, text } from './harness';
 import { modals, notices } from './stubs/obsidian';
+import { webm } from './webm-fixture';
+import { newSession } from '../src/types';
 import { MeetingRecorder } from '../src/recorder';
 import { RecoveryJournal } from '../src/recovery';
 
@@ -93,6 +95,22 @@ test('stopping twice, or pressing the hotkey while stopping, finalizes once', as
 	assert.equal(FakeRecorder.all.length, 1);
 	assert.equal(env.ai.transcriptions.length, 1);
 	assert.equal(modals.length, 0);
+});
+
+test('unloading while the mic prompt is open releases the mic and starts nothing', async () => {
+	const env = await setup();
+	let stopped = 0;
+	media.mic.tracks[0].stop = () => void stopped++;
+	const prompt = new Deferred<void>();
+	media.prompt = prompt.promise;
+	const starting = env.plugin.startRecording();
+	await settle();
+	env.plugin.onunload();
+	prompt.resolve();
+	await starting;
+	assert.equal(stopped, 1);
+	assert.equal(FakeRecorder.all.length, 0);
+	assert.equal(env.plugin.session.status, 'idle');
 });
 
 // ---- recovery --------------------------------------------------------------
@@ -224,4 +242,89 @@ test('remove waits for queued writes, so no chunk reappears', async () => {
 	await settle();
 	assert.equal(store.recordings.size, 0);
 	assert.equal(store.chunks.size, 0);
+});
+
+test('recorded and restored audio gets a length; imported audio and stored chunks do not change', async () => {
+	const bytes = webm();
+	const env = await setup();
+	const real = FakeRecorder.prototype.stop;
+	FakeRecorder.prototype.stop = function (this: InstanceType<typeof FakeRecorder>) {
+		this.state = 'inactive';
+		setTimeout(() => this.onstop?.(), 0);
+	};
+	try {
+		await env.plugin.startRecording();
+		FakeRecorder.all[0].ondataavailable?.({ data: new Blob([bytes]) });
+		await env.plugin.stopRecording();
+	} finally {
+		FakeRecorder.prototype.stop = real;
+	}
+	await settle();
+	const length = bytes.length + 11;
+	assert.equal(env.plugin.session.audioData!.byteLength, length);
+	const [chunk] = [...env.store.chunks.values()][0];
+	assert.equal(chunk.size, bytes.length);
+
+	env.plugin.cancelActive();
+	await settle();
+	const id = env.plugin.session.recoveryId!;
+	env.plugin.session = newSession();
+	await env.plugin.restoreRecording({ id, startedAt: 1, mime: 'audio/webm', chunks: 1 });
+	assert.equal(env.plugin.session.audioData!.byteLength, length);
+
+	env.plugin.session = newSession();
+	await env.plugin.importFromDisk({ name: 'a.webm', type: 'audio/webm', arrayBuffer: async () => bytes.slice().buffer } as never);
+	assert.equal(env.plugin.session.audioData!.byteLength, bytes.length);
+	assert.equal(text(env.plugin.session.audioData), new TextDecoder().decode(bytes));
+});
+
+test('text typed while the mic was opening stops the recording from replacing it', async () => {
+	const env = await setup();
+	const old = reviewed(env);
+	await env.plugin.saveNote(); // saved, so the recording starts without a question
+	let stopped = 0;
+	media.mic.tracks[0].stop = () => void stopped++;
+	const prompt = new Deferred<void>();
+	media.prompt = prompt.promise;
+	const starting = env.plugin.startRecording();
+	await settle();
+	old.memo = 'typed during the prompt';
+	prompt.resolve();
+	await starting;
+	await settle();
+	assert.equal(env.plugin.session, old);
+	assert.ok(stopped > 0);
+	assert.equal(env.plugin.recorder.hasRecording(), false);
+	assert.equal(env.store.recordings.size, 0);
+	assert.equal(modals.length, 0);
+	assert.match(notices.join(), /Recording not started.*edited/);
+});
+
+test('a recorder error is not reported as a lost microphone', async () => {
+	const env = await setup();
+	const recorder = await record(env);
+	notices.length = 0;
+	recorder.onerror?.(new Error('encoder'));
+	await settle();
+	assert.equal(text(env.plugin.session.audioData), '[one][end]');
+	assert.match(notices.join(), /recorder error\. The audio recorded so far was kept/);
+	assert.doesNotMatch(notices.join(), /Microphone/);
+});
+
+test('a recording that ends with nothing captured says only that', async () => {
+	for (const [cause, end] of [
+		['Microphone disconnected', (r: FakeRecorder) => r.onstop?.()],
+		['recorder error', (r: FakeRecorder) => (r.onerror?.(null), r.onstop?.())],
+	] as const) {
+		const env = await setup();
+		await env.plugin.startRecording();
+		notices.length = 0;
+		const recorder = FakeRecorder.all[0];
+		recorder.state = 'inactive';
+		end(recorder);
+		await settle();
+		assert.equal(notices.length, 1, notices.join());
+		assert.match(notices[0], new RegExp(`${cause}.*Nothing was recorded`));
+		assert.equal(env.plugin.session.status, 'idle');
+	}
 });

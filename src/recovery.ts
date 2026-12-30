@@ -28,10 +28,13 @@ const CHUNKS = 'chunks';
 
 export class IndexedDbRecoveryStore implements RecoveryStore {
 	private db: Promise<IDBDatabase> | null = null;
+	private closed = false;
 
 	constructor(private name: string) {}
 
 	private open(): Promise<IDBDatabase> {
+		// A connection opened after close() would have nothing left to close it.
+		if (this.closed) return Promise.reject(new Error('Recovery storage is closed.'));
 		if (this.db) return this.db;
 		const opening = new Promise<IDBDatabase>((resolve, reject) => {
 			const req = window.indexedDB.open(this.name, 1);
@@ -39,22 +42,47 @@ export class IndexedDbRecoveryStore implements RecoveryStore {
 				req.result.createObjectStore(RECORDINGS, { keyPath: 'id' });
 				req.result.createObjectStore(CHUNKS, { keyPath: ['id', 'seq'] });
 			};
-			req.onsuccess = () => resolve(req.result);
+			req.onsuccess = () => {
+				const db = req.result;
+				// The browser can drop the connection (e.g. its storage is cleared). Open a new one next time.
+				db.onclose = () => this.forget(opening);
+				db.onversionchange = () => {
+					db.close();
+					this.forget(opening);
+				};
+				resolve(db);
+			};
 			req.onerror = () => reject(req.error ?? new Error('Could not open recovery storage.'));
 		});
 		// A failed open must not be cached, or one transient error disables recovery for good.
-		opening.catch(() => {
-			if (this.db === opening) this.db = null;
-		});
+		opening.catch(() => this.forget(opening));
 		this.db = opening;
 		return opening;
 	}
 
+	/** Drop a connection from the cache, unless a newer one has already taken its place. */
+	private forget(connection: Promise<IDBDatabase>): void {
+		if (this.db === connection) this.db = null;
+	}
+
+	private async transaction(mode: IDBTransactionMode): Promise<IDBTransaction> {
+		const stores = [RECORDINGS, CHUNKS];
+		const connection = this.open();
+		const db = await connection;
+		try {
+			return db.transaction(stores, mode);
+		} catch (err) {
+			// Closed under us without an event yet. Reopen, once.
+			if ((err as { name?: string }).name !== 'InvalidStateError') throw err;
+			this.forget(connection);
+			return (await this.open()).transaction(stores, mode);
+		}
+	}
+
 	/** Run `work` in one transaction and resolve once it has actually committed. */
 	private async run<T>(mode: IDBTransactionMode, work: (tx: IDBTransaction) => () => T): Promise<T> {
-		const db = await this.open();
+		const tx = await this.transaction(mode);
 		return new Promise<T>((resolve, reject) => {
-			const tx = db.transaction([RECORDINGS, CHUNKS], mode);
 			const result = work(tx);
 			tx.oncomplete = () => resolve(result());
 			tx.onerror = () => reject(tx.error ?? new Error('Recovery storage failed.'));
@@ -111,6 +139,7 @@ export class IndexedDbRecoveryStore implements RecoveryStore {
 	}
 
 	close(): void {
+		this.closed = true;
 		void this.db?.then((db) => db.close()).catch(() => {});
 		this.db = null;
 	}

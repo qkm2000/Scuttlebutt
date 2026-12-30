@@ -310,17 +310,19 @@ export function parseTranscriptResponse(rawText: string): string {
 	const segments = Array.isArray(data.segments) ? data.segments : null;
 	// Speaker-labeled segments (diarization) take priority — otherwise we'd flatten
 	// the transcript and lose the "who said what" the diarizer worked to produce.
-	if (segments && segments.some(segmentHasSpeaker)) {
-		return formatDiarizedSegments(segments);
-	}
-	// An empty string is a real answer (silence), not a reason to return the raw JSON.
-	if (typeof data.text === 'string') return data.text.trim();
-	if (segments) {
-		return segments.map((s) => (isRecord(s) ? str(s.text) : '')).join(' ').trim();
-	}
-	if (typeof data.transcript === 'string') return data.transcript.trim();
-	const deep = deepTranscript(data);
-	if (deep !== null) return deep.trim();
+	const turns = segments && segments.some(segmentHasSpeaker) ? formatDiarizedSegments(segments) : '';
+	if (turns) return turns;
+	// Some servers send an empty `text` with the words elsewhere, so a blank field isn't final.
+	const fields = [
+		typeof data.text === 'string' ? data.text : null,
+		segments ? segments.map((s) => (isRecord(s) ? str(s.text) : '')).join(' ') : null,
+		typeof data.transcript === 'string' ? data.transcript : null,
+		deepTranscript(data),
+	].filter((f): f is string => f !== null);
+	const found = fields.find((f) => f.trim());
+	if (found !== undefined) return found.trim();
+	// Blank everywhere is a real answer (silence), not a reason to return the raw JSON.
+	if (fields.length > 0) return '';
 	throw new Error(`The transcription endpoint returned no text: ${truncate(rawText.trim(), 200)}`);
 }
 

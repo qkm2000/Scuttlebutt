@@ -1,25 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { click, Deferred, FakeRecorder, record, settle, setup, text, type Env } from './harness';
+import { click, Deferred, disk, FakeRecorder, media, record, reviewed, settle, setup, text } from './harness';
 import { newSession } from '../src/types';
 import { modals, notices } from './stubs/obsidian';
-
-const disk = (name = 'clip.mp3') =>
-	({ name, type: 'audio/mpeg', arrayBuffer: async () => new TextEncoder().encode('new clip').buffer }) as unknown as File;
-
-/** A meeting with a reviewed transcript and summary that has not been saved. */
-function unsaved({ plugin }: Env) {
-	const s = plugin.session;
-	s.status = 'ready';
-	s.audioData = new ArrayBuffer(3);
-	s.audioRecorded = true;
-	s.transcript = 'old transcript';
-	s.summary = 'old summary';
-	// As generated, so nothing here counts as a hand edit.
-	s.generatedTranscript = s.transcript;
-	s.generatedSummary = s.summary;
-	return s;
-}
 
 test('the hotkey during transcription leaves the run alone', async () => {
 	const env = await setup();
@@ -66,7 +49,7 @@ test('"New" during a run: the late transcript is dropped and nothing is summariz
 
 test('"New" during a summary: late streaming deltas and the result miss the new session', async () => {
 	const env = await setup();
-	unsaved(env);
+	reviewed(env);
 	void env.plugin.regenerateSummary();
 	await settle();
 
@@ -87,7 +70,7 @@ test('"New" during a summary: late streaming deltas and the result miss the new 
 
 test('import over unsaved work keeps it unless the user agrees', async () => {
 	const env = await setup();
-	const old = unsaved(env);
+	const old = reviewed(env);
 
 	let importing = env.plugin.importFromDisk(disk());
 	await settle();
@@ -112,7 +95,7 @@ test('import over unsaved work keeps it unless the user agrees', async () => {
 
 test('an unreadable import loses nothing and asks nothing', async () => {
 	const env = await setup();
-	const old = unsaved(env);
+	const old = reviewed(env);
 	env.vault.unreadable = true;
 	await env.plugin.importFromVault({ name: 'x.mp3', extension: 'mp3', path: 'x.mp3' } as never);
 	await env.plugin.importFromDisk({ name: 'y.mp3', arrayBuffer: async () => Promise.reject(new Error('no')) } as never);
@@ -133,7 +116,7 @@ test('an imported clip with nothing else is replaced without asking', async () =
 
 test('recording from "error" with a transcript asks first', async () => {
 	const env = await setup();
-	const old = unsaved(env);
+	const old = reviewed(env);
 	old.status = 'error';
 
 	let starting = env.plugin.startRecording();
@@ -152,8 +135,7 @@ test('recording from "error" with a transcript asks first', async () => {
 
 test('a denied mic keeps the old meeting', async () => {
 	const env = await setup();
-	const old = unsaved(env);
-	const { media } = await import('./harness');
+	const old = reviewed(env);
 	media.deny = true;
 	const starting = env.plugin.startRecording();
 	await settle();
@@ -165,13 +147,13 @@ test('a denied mic keeps the old meeting', async () => {
 
 test('a saved meeting is replaced without asking; editing it during the save counts as unsaved', async () => {
 	const env = await setup();
-	unsaved(env);
+	reviewed(env);
 	await env.plugin.saveNote();
 	await record(env);
 	assert.equal(modals.length, 0);
 
 	const other = await setup();
-	const s = unsaved(other);
+	const s = reviewed(other);
 	other.vault.duringWrite = () => (s.memo = 'typed while saving');
 	await other.plugin.saveNote();
 	const reset = other.plugin.requestNewSession();
@@ -193,7 +175,7 @@ test('a note cannot be saved mid-recording', async () => {
 
 test('regenerate keeps the previous summary on cancel, error and a blank answer', async () => {
 	const env = await setup();
-	const s = unsaved(env);
+	const s = reviewed(env);
 	s.reasoning = 'old thinking';
 	const kept = () => {
 		assert.equal(s.summary, 'old summary');
@@ -229,7 +211,7 @@ test('regenerate keeps the previous summary on cancel, error and a blank answer'
 test('cancelling while naming keeps the new, structured summary', async () => {
 	const env = await setup();
 	env.plugin.settings.generateTitle = true;
-	const s = unsaved(env);
+	const s = reviewed(env);
 	const run = env.plugin.regenerateSummary();
 	await settle();
 	env.ai.summaries[0].resolve({ summary: 'new overview', reasoning: '' });
@@ -244,7 +226,7 @@ test('cancelling while naming keeps the new, structured summary', async () => {
 
 test('a blank or cancelled re-transcription keeps the transcript', async () => {
 	const env = await setup();
-	const s = unsaved(env);
+	const s = reviewed(env);
 	let run = env.plugin.retranscribe();
 	await settle();
 	env.ai.transcriptions[0].resolve({ text: '  ', hasSpeakers: false });
@@ -277,7 +259,7 @@ test('a run whose session is gone stays silent, whether it succeeds or fails', a
 	};
 	const restoreViews = env.plugin.refreshViews.bind(env.plugin);
 
-	unsaved(env).diarize = true;
+	reviewed(env).diarize = true;
 	let run = env.plugin.runPipeline();
 	await settle();
 	let untouched = replace();
@@ -287,7 +269,7 @@ test('a run whose session is gone stays silent, whether it succeeds or fails', a
 	assert.equal(env.ai.summaries.length, 0);
 
 	env.plugin.refreshViews = restoreViews;
-	unsaved(env);
+	reviewed(env);
 	run = env.plugin.regenerateSummary();
 	await settle();
 	untouched = replace();

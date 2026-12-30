@@ -15,6 +15,9 @@ if (entryPoints.length === 0) {
   process.exit(1);
 }
 
+// A renamed or removed test must not keep running from an old bundle.
+fs.rmSync('.test-out', { recursive: true, force: true });
+
 esbuild
   .build({
     entryPoints,

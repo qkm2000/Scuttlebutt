@@ -53,11 +53,20 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 /** The server answered and said no. Sending the same request without streaming would not help. */
 class ServerError extends Error {}
 
-/** A rejected request that names streaming as the thing it can't do. */
-function refusesStreaming(message: string): boolean {
-	return /stream\w*\W[^.]{0,60}(not |un)(supported|allowed|implemented)|(not support|unsupported)[^.]{0,40}stream/i.test(
-		message
-	);
+/** A refusal of the streaming request itself; the one-shot request may still work. */
+class StreamRefused extends Error {}
+
+/**
+ * Statuses that can mean "not like that": a bad request, method, format or parameter. Anything
+ * else (auth, missing model or route, rate limit, server failure) would fail the same way again.
+ */
+const RETRY_WITHOUT_STREAMING = new Set([400, 405, 406, 415, 422, 501]);
+
+/** The reply held thinking but no answer. Carries the thinking so it can still be shown. */
+export class ThinkingOnlyError extends Error {
+	constructor(readonly reasoning: string) {
+		super('The model returned only thinking and no summary.');
+	}
 }
 
 /** Statuses a server uses to reject parameters it doesn't know. */
@@ -268,9 +277,12 @@ export class AIService {
 		maxTokens: number,
 		temperature: number,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
+		reasoning?: ReasoningLevel,
+		/** The server has already rejected the reasoning params, so don't send them again. */
+		omitParams = false
 	): Promise<{ content: string; reasoning: string; truncated: boolean }> {
 		const env = this.chatEnvelope(maxTokens, reasoning);
+		if (omitParams) env.params = {};
 		const send = (params: Record<string, unknown>) =>
 			this.request(
 				env.url,
@@ -334,7 +346,9 @@ export class AIService {
 		temperature: number,
 		onDelta: (answer: string, reasoning: string) => void,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
+		reasoning?: ReasoningLevel,
+		/** Told when the server rejects the reasoning params, even if the request then fails. */
+		onParamsRejected?: () => void
 	): Promise<Reply> {
 		const env = this.chatEnvelope(maxTokens, reasoning);
 		const headers = { ...env.headers, Accept: 'text/event-stream' };
@@ -417,13 +431,14 @@ export class AIService {
 			let resp = await send(env.params);
 			// Strict servers reject the non-standard reasoning params: try once without them.
 			if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) {
+				onParamsRejected?.();
 				arm();
 				resp = await send({});
 			}
 			if (!resp.ok) {
 				const errText = await resp.text().catch(() => '');
 				const message = `LLM request failed (HTTP ${resp.status}): ${truncate(errText, 200)}`;
-				throw refusesStreaming(errText) ? new Error(message) : new ServerError(message);
+				throw RETRY_WITHOUT_STREAMING.has(resp.status) ? new StreamRefused(message) : new ServerError(message);
 			}
 			if (!resp.body) throw new Error('Streaming not supported by this response.');
 
@@ -496,6 +511,7 @@ export class AIService {
 		const user = parts.join('\n');
 
 		let reply: Reply | null = null;
+		let paramsRejected = false;
 		if (opts.onDelta) {
 			try {
 				reply = await this.chatStream(
@@ -505,29 +521,43 @@ export class AIService {
 					0.3,
 					opts.onDelta,
 					opts.signal,
-					opts.reasoning
+					opts.reasoning,
+					() => (paramsRejected = true)
 				);
 			} catch (err) {
-				// A cancel, timeout or error from the server is terminal; anything else (e.g. a server without CORS
-				// that can't stream over fetch) falls back to a one-shot request.
+				// A cancel, timeout or error from the server is terminal; anything else (a refusal to
+				// stream, or a server without CORS that can't stream over fetch) falls back to a
+				// one-shot request.
 				if ((err instanceof Error && err.name === 'AbortError') || opts.signal?.aborted) throw err;
-				if (err instanceof ServerError || /timed out/i.test(errorMessage(err))) throw err;
+				// The timeout test must not read a refusal's body, which is the server's wording.
+				if (!(err instanceof StreamRefused) && (err instanceof ServerError || /timed out/i.test(errorMessage(err)))) {
+					throw err;
+				}
 				console.warn('Scuttlebutt: streaming failed, falling back to a one-shot request', err);
 			}
 		}
 		if (!reply) {
-			const raw = await this.chatRaw(system, user, this.settings.summaryMaxTokens, 0.3, opts.signal, opts.reasoning);
+			const raw = await this.chatRaw(
+				system,
+				user,
+				this.settings.summaryMaxTokens,
+				0.3,
+				opts.signal,
+				opts.reasoning,
+				paramsRejected
+			);
 			const split = splitReasoning(raw.content);
 			const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
 			reply = { answer: split.answer, reasoning, truncated: raw.truncated };
 		}
 		const summary = stripCodeFences(reply.answer);
-		if (!summary && (reply.reasoning || reply.truncated)) {
+		if (!summary && reply.truncated) {
 			throw new Error(
 				'The model spent its whole token budget on thinking and wrote no summary. ' +
 					'Raise the summary length limit or lower the reasoning effort in settings.'
 			);
 		}
+		if (!summary && reply.reasoning) throw new ThinkingOnlyError(reply.reasoning);
 		return { summary, reasoning: reply.reasoning, truncated: reply.truncated };
 	}
 

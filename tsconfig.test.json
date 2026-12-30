@@ -1,0 +1,9 @@
+{
+  // The tests run under Node, which the shipped code must not assume.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["dom", "es2022"],
+    "types": ["node"]
+  },
+  "include": ["src", "tests"]
+}

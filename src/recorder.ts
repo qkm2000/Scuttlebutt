@@ -1,3 +1,6 @@
+/** Why a recording ended without being asked to. */
+export type StopReason = 'mic-lost' | 'error';
+
 export class MeetingRecorder {
 	private mediaRecorder: MediaRecorder | null = null;
 	private stream: MediaStream | null = null;
@@ -45,7 +48,7 @@ export class MeetingRecorder {
 		/** Called with each chunk as it is captured. */
 		onChunk?: (chunk: Blob) => void;
 		/** Called once if the recording ends without stop() being called (e.g. mic unplugged). */
-		onUnexpectedStop?: (blob: Blob) => void;
+		onUnexpectedStop?: (blob: Blob, reason: StopReason) => void;
 		/** Called if the mic is lost but recording carries on with the other sources. */
 		onMicLost?: () => void;
 	}): Promise<{ systemAudio: boolean; micFallback?: boolean }> {
@@ -136,6 +139,8 @@ export class MeetingRecorder {
 			this.chunks.push(e.data);
 			opts.onChunk?.(e.data);
 		};
+		// A recorder that stops without reporting an error has lost its input.
+		let reason: StopReason = 'mic-lost';
 		recorder.onstop = () => {
 			if (this.mediaRecorder !== recorder) return;
 			if (this.settleStop) {
@@ -143,12 +148,13 @@ export class MeetingRecorder {
 				return;
 			}
 			const blob = this.takeBlob();
-			opts.onUnexpectedStop?.(blob);
+			opts.onUnexpectedStop?.(blob, reason);
 		};
 		// An error is followed by a final chunk and `stop`, so finalizing waits for those.
 		// Ask for the stop in case the recorder hasn't gone inactive by itself.
 		recorder.onerror = (e) => {
 			console.warn('Scuttlebutt: recorder error', e);
+			reason = 'error';
 			if (this.mediaRecorder === recorder && recorder.state !== 'inactive') recorder.stop();
 		};
 		recorder.start(1000);

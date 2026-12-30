@@ -7,8 +7,8 @@
     "dev": "node ./esbuild.js",
     "build": "tsc --noEmit && node ./esbuild.js",
     "build:tests": "node ./esbuild.test.js",
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint \"src/**/*.ts\"",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "lint": "eslint \"src/**/*.ts\" \"tests/**/*.ts\"",
     "test": "node ./esbuild.test.js && node --test .test-out/*.test.mjs"
   },
   "keywords": [
@@ -25,6 +25,7 @@
     "esbuild": "^0.24.0",
     "eslint": "^9.39.5",
     "eslint-plugin-obsidianmd": "^0.4.2",
+    "fake-indexeddb": "^6.2.9",
     "obsidian": "^1.13.1",
     "typescript": "^5.4.0",
     "typescript-eslint": "^8.70.0"

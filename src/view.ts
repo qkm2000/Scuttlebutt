@@ -10,6 +10,9 @@ export class ScuttlebuttView extends ItemView {
 	private audioUrl: string | null = null;
 	private audioUrlFor: ArrayBuffer | null = null;
 	private progressEl: HTMLElement | null = null;
+	// Kept so a settings change can update the run options without a re-render.
+	private runOptionEls: { diarize: HTMLInputElement; stream: HTMLInputElement; thinking: HTMLSelectElement } | null =
+		null;
 	// Disclosure state, kept across re-renders (both collapsed by default).
 	private runOptionsOpen = false;
 	private reasoningOpen = false;
@@ -86,6 +89,7 @@ export class ScuttlebuttView extends ItemView {
 		this.streamSummaryEl = null;
 		this.streamReasoningEl = null;
 		this.progressEl = null;
+		this.runOptionEls = null;
 		const root = this.contentEl;
 		root.empty();
 		root.addClass('mh-root');
@@ -261,7 +265,6 @@ export class ScuttlebuttView extends ItemView {
 
 		const diarToggle = checks.createEl('label', { cls: 'mh-diar' });
 		const diarCb = diarToggle.createEl('input', { attr: { type: 'checkbox' } });
-		diarCb.checked = s.diarize;
 		diarCb.disabled = disabled;
 		setIcon(diarToggle.createSpan('mh-diar-icon'), 'users');
 		diarToggle.createSpan({ text: 'Identify speakers' });
@@ -272,7 +275,6 @@ export class ScuttlebuttView extends ItemView {
 
 		const streamToggle = checks.createEl('label', { cls: 'mh-diar' });
 		const streamCb = streamToggle.createEl('input', { attr: { type: 'checkbox' } });
-		streamCb.checked = s.stream;
 		streamCb.disabled = disabled;
 		setIcon(streamToggle.createSpan('mh-diar-icon'), 'zap');
 		streamToggle.createSpan({ text: 'Stream summary' });
@@ -297,12 +299,32 @@ export class ScuttlebuttView extends ItemView {
 			['max', 'Max'],
 		];
 		for (const [val, label] of THINK_OPTIONS) thinkSel.createEl('option', { value: val, text: label });
-		thinkSel.value = s.reasoningEffort;
 		thinkSel.disabled = disabled;
 		thinkSel.onchange = () => {
 			s.reasoningEffort = thinkSel.value as ReasoningLevel;
 			s.chosenOptions.add('reasoningEffort');
 		};
+
+		this.runOptionEls = { diarize: diarCb, stream: streamCb, thinking: thinkSel };
+		this.updateRunOptions();
+	}
+
+	/**
+	 * Show the options a run would use. While recording or running, that is the ones it started
+	 * with, whatever the settings say now.
+	 */
+	updateRunOptions(): void {
+		const els = this.runOptionEls;
+		if (!els) return;
+		const s = this.s;
+		const fixed =
+			this.plugin.isCapturing() ||
+			s.status === 'recording' ||
+			s.status === 'transcribing' ||
+			s.status === 'summarizing';
+		els.diarize.checked = fixed ? s.diarize : this.plugin.runOption(s, 'diarize');
+		els.stream.checked = fixed ? s.stream : this.plugin.runOption(s, 'stream');
+		els.thinking.value = fixed ? s.reasoningEffort : this.plugin.runOption(s, 'reasoningEffort');
 	}
 
 	private renderEmpty(root: HTMLElement): void {

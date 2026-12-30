@@ -14,6 +14,8 @@ follows [Semantic Versioning](https://semver.org/).
 - A confirmation before an unsaved meeting is discarded by starting a recording,
   importing a file or pressing "New".
 - A confirmation before a new transcription or summary replaces one you edited.
+- "New", recording and importing wait until a note has finished saving, so a failed
+  save loses nothing.
 - A notice when a summary is cut off at the length limit.
 - The default microphone is used, with a notice, when the selected one is missing.
   The device settings show a missing device as unavailable.
@@ -23,6 +25,10 @@ follows [Semantic Versioning](https://semver.org/).
 - The start / stop command now stops a paused recording.
 - A disconnected microphone no longer loses the audio recorded so far. When other
   audio sources are mixed in, a notice says the mic was lost and recording goes on.
+- A recorder error is reported as such, and a recording that stops with nothing
+  captured says so.
+- Text you type while the microphone prompt is open is no longer discarded: the
+  recording does not start, and you are told why.
 - A cancelled, failed or empty summary keeps the previous one, and an empty
   transcription keeps the previous transcript.
 - A transcription or summary that finishes after you have moved on no longer
@@ -35,12 +41,17 @@ follows [Semantic Versioning](https://semver.org/).
   Imported files are left as they are.
 - A web page or an error reply from the transcription server is reported instead of
   being used as the transcript.
-- Cancel takes effect at once when the server does not allow streaming requests.
+- Cancel takes effect at once with servers that block direct (CORS) requests,
+  transcription included.
 - An error sent in the middle of a streamed summary, or an answer made of thinking
   only, is reported as a failure.
 - Servers that reject the reasoning parameters are retried once without them.
-- A blank generated title or tag list keeps the current one, and a title or tags you
-  type while they are being generated are not overwritten.
+- A summary that cannot be streamed is requested in one piece, but not after a
+  sign-in, missing model, rate limit or server error.
+- A transcription reply with an empty "text" field is read from its other fields.
+- A reply made of thinking only is shown under "Model thinking".
+- A blank generated title or tag list keeps the current one, and changes you make to
+  the title or tags while they are being generated are kept.
 - The summary and transcript boxes are read-only while being generated, and
   generation is refused while recording.
 - The finished progress bar now disappears without moving your cursor, scroll
@@ -49,12 +60,13 @@ follows [Semantic Versioning](https://semver.org/).
   New like the sidebar button does.
 - The note's title heading follows the title, unless you edited the heading.
 - Saving works when a folder exists with different capitalisation, and a failed save
-  is reported even if you have moved on.
+  keeps the meeting open.
 - Tags, participants and dates are always quoted in the note's properties.
 - Tags in any language and with emoji are kept.
-- Sidebar run options you did not change now follow the settings.
+- Sidebar run options you did not change now follow the settings. A recording or
+  run already under way keeps the ones it started with.
 - An API key saved in data.json is no longer ignored in favour of an older one, and
-  you are told if secure storage is unavailable.
+  you are told if secure storage is unavailable or a key cannot be read from it.
 - Disabling the plugin while the microphone prompt is open releases the microphone.
 
 ## [1.2.0] - Safe Harbor (2026-09-09)

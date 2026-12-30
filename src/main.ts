@@ -36,15 +36,16 @@ import {
 	MeetingSession,
 	mmt,
 	newSession,
+	RunOption,
 	ScuttlebuttSettings,
 	SessionStatus,
 	VIEW_TYPE_SCUTTLEBUTT,
 } from './types';
-import { MeetingRecorder } from './recorder';
+import { MeetingRecorder, StopReason } from './recorder';
 import { contentFingerprint, hasUnsavedWork } from './session-guard';
 import { IndexedDbRecoveryStore, RecoveryJournal, RecoveryStore, StoredRecording } from './recovery';
 import { ConfirmModal, RecoveryChoice, RecoveryModal, SaveChoiceModal } from './modals';
-import { AIService } from './ai';
+import { AIService, ThinkingOnlyError } from './ai';
 import { withWebmDuration } from './webm';
 import { ScuttlebuttView } from './view';
 import { ScuttlebuttSettingTab } from './settings-tab';
@@ -64,6 +65,13 @@ function isHandEdited(current: string, generated: string | null): boolean {
 /** Why the current session is about to be replaced. */
 type ReplaceReason = 'record' | 'import' | 'new' | 'restore';
 
+/** The setting each sidebar run option follows until the user changes it there. */
+const OPTION_SETTINGS = {
+	diarize: 'sttDiarize',
+	reasoningEffort: 'reasoningEffort',
+	stream: 'streamSummary',
+} as const;
+
 export default class ScuttlebuttPlugin extends Plugin {
 	declare settings: ScuttlebuttSettings;
 	session: MeetingSession = newSession();
@@ -80,6 +88,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 	// Keys that secret storage failed to take. They stay in data.json rather than being lost.
 	private keysInData = new Set<'stt' | 'llm'>();
 	private warnedPlaintextKey = false;
+	private warnedUnreadableKey = false;
 	private unloaded = false;
 
 	/** True while a transcription, summary, or save is running. */
@@ -192,6 +201,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 			} catch {
 				// The error is not logged: it could quote the key.
 				if (plaintext) this.keepKeyInData(which);
+				else this.warnUnreadableKey();
 				return plaintext;
 			}
 		};
@@ -212,10 +222,17 @@ export default class ScuttlebuttPlugin extends Plugin {
 		);
 	}
 
+	private warnUnreadableKey(): void {
+		if (this.warnedUnreadableKey) return;
+		this.warnedUnreadableKey = true;
+		new Notice('Could not read your API key from secure storage.', 10000);
+	}
+
 	async saveSettings(): Promise<void> {
-		// Persist only. AIService holds `settings` by reference (mutated in place), so it needs
-		// no rebuild; and the sidebar reads session state, not settings, so no re-render is
-		// needed here. Re-rendering per keystroke rebuilt the audio Blob and reset playback.
+		// AIService holds `settings` by reference (mutated in place), so it needs no rebuild. Only
+		// the sidebar's run options mirror settings, and they are updated in place: a full render
+		// per keystroke rebuilt the audio Blob and reset playback.
+		for (const view of this.getViews()) view.updateRunOptions();
 		// API keys are blanked before persisting so they never touch data.json (except one
 		// that secret storage refused, to avoid data loss).
 		await this.saveData({
@@ -326,19 +343,30 @@ export default class ScuttlebuttPlugin extends Plugin {
 		for (const view of this.getViews()) view.render();
 	}
 
+	/** What a run on `s` started now would use: the choice made in the sidebar, else the setting. */
+	runOption<K extends RunOption>(s: MeetingSession, key: K): MeetingSession[K] {
+		return (s.chosenOptions.has(key) ? s[key] : this.settings[OPTION_SETTINGS[key]]) as MeetingSession[K];
+	}
+
+	/** Fix the options for a run that is starting, so later settings changes don't reach it. */
+	private takeRunOptions(s: MeetingSession): void {
+		s.diarize = this.runOption(s, 'diarize');
+		s.reasoningEffort = this.runOption(s, 'reasoningEffort');
+		s.stream = this.runOption(s, 'stream');
+	}
+
 	/**
 	 * A new empty session for a recording or import. Run options come from the settings,
 	 * except the ones the user changed in the sidebar, which persist until "New".
 	 */
 	private freshSession(): MeetingSession {
 		const s = this.session;
-		const chosen = s.chosenOptions;
 		const next = newSession(
-			chosen.has('diarize') ? s.diarize : this.settings.sttDiarize,
-			chosen.has('reasoningEffort') ? s.reasoningEffort : this.settings.reasoningEffort,
-			chosen.has('stream') ? s.stream : this.settings.streamSummary
+			this.runOption(s, 'diarize'),
+			this.runOption(s, 'reasoningEffort'),
+			this.runOption(s, 'stream')
 		);
-		next.chosenOptions = new Set(chosen);
+		next.chosenOptions = new Set(s.chosenOptions);
 		return next;
 	}
 
@@ -375,7 +403,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 			new ConfirmModal(
 				this.app,
 				cancelsRun
-					? 'A transcription, summary or save is in progress. Cancel it and start a new session? Unsaved work in this meeting will be discarded.'
+					? 'A transcription or summary is in progress. Cancel it and start a new session? Unsaved work in this meeting will be discarded.'
 					: 'This meeting has not been saved. Discard it?',
 				cancelsRun ? 'Cancel run & start new' : 'Discard',
 				() => resolve(true),
@@ -392,6 +420,11 @@ export default class ScuttlebuttPlugin extends Plugin {
 		const starting = reason !== 'record' && this.startingRecording;
 		if (starting || this.stopping || this.recorder.hasRecording()) {
 			new Notice('Finish the current recording first.');
+			return true;
+		}
+		// A save can't be cancelled and may still fail, so the meeting stays until it is done.
+		if (this.session.status === 'saving') {
+			new Notice('Wait for the note to finish saving.');
 			return true;
 		}
 		if (!allowBusy && this.isBusy()) {
@@ -442,6 +475,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 			// The plugin may have been unloaded while the confirmation was open.
 			if (this.unloaded) return;
 			const previous = this.session;
+			// What the user has agreed to replace, to notice edits made while the mic opens.
+			const agreedContent = contentFingerprint(previous);
 			const recoveryId = crypto.randomUUID();
 			const startedAt = Date.now();
 			let session: MeetingSession | null = null;
@@ -453,8 +488,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 					captureSystemAudio: this.settings.captureSystemAudio,
 					onChunk: (chunk) =>
 						this.recovery.append({ id: recoveryId, startedAt, mime: this.recorder.getMimeType() }, chunk),
-					onUnexpectedStop: (blob) => {
-						if (session) void this.handleUnexpectedStop(session, blob);
+					onUnexpectedStop: (blob, reason) => {
+						if (session) void this.handleUnexpectedStop(session, blob, reason);
 					},
 					onMicLost: () =>
 						new Notice('Microphone disconnected. Still recording the other audio sources.', 10000),
@@ -470,11 +505,19 @@ export default class ScuttlebuttPlugin extends Plugin {
 				this.recorder.abort();
 				return;
 			}
-			// A run may have started on the previous meeting while the mic was opening.
+			// A run may have started on the previous meeting while the mic was opening, or the
+			// user may have typed into it. Not asked about here: that would record behind a modal.
+			let blocked: string | null = null;
 			if (this.session !== previous || this.isBusy()) {
+				blocked = 'the current meeting is busy.';
+			} else if (contentFingerprint(previous) !== agreedContent && hasUnsavedWork(previous)) {
+				blocked =
+					'the current meeting was edited while the microphone was opening. Save it, or start again to discard it.';
+			}
+			if (blocked) {
 				this.recorder.abort();
 				void this.recovery.remove(recoveryId);
-				new Notice('Recording not started: the current meeting is busy.');
+				new Notice('Recording not started: ' + blocked, 8000);
 				return;
 			}
 			if (result.micFallback) {
@@ -515,12 +558,15 @@ export default class ScuttlebuttPlugin extends Plugin {
 	}
 
 	/** The recorder stopped on its own (e.g. the mic was unplugged). Keep what it captured. */
-	private async handleUnexpectedStop(s: MeetingSession, blob: Blob): Promise<void> {
+	private async handleUnexpectedStop(s: MeetingSession, blob: Blob, reason: StopReason): Promise<void> {
 		this.stopping = true;
 		try {
 			this.bankRecordedTime(s);
-			new Notice('Microphone disconnected. The audio recorded so far was kept.', 10000);
-			await this.finalizeRecording(s, blob);
+			const cause =
+				reason === 'error' ? 'Recording stopped because of a recorder error.' : 'Microphone disconnected.';
+			// Only claim something was kept when something was.
+			if (blob.size > 0) new Notice(`${cause} The audio recorded so far was kept.`, 10000);
+			await this.finalizeRecording(s, blob, `${cause} Nothing was recorded.`);
 		} finally {
 			this.stopping = false;
 		}
@@ -537,10 +583,10 @@ export default class ScuttlebuttPlugin extends Plugin {
 	}
 
 	/** Turn a finished recording into the session's audio. */
-	private async finalizeRecording(s: MeetingSession, blob: Blob): Promise<void> {
+	private async finalizeRecording(s: MeetingSession, blob: Blob, emptyNotice = 'Recording was empty.'): Promise<void> {
 		this.stopStatusBarTimer();
 		if (blob.size === 0) {
-			new Notice('Recording was empty.');
+			new Notice(emptyNotice, 8000);
 			if (s.recoveryId) void this.recovery.remove(s.recoveryId);
 			s.recoveryId = null;
 			this.setStatus(s, 'idle');
@@ -561,7 +607,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 		this.refreshViews();
 		if (this.session !== s || !s.audioData) return;
 		new Notice('Recording saved. Transcribing…');
-		void this.runPipeline();
+		// This finishes the recording's own run, so it keeps the options it started with.
+		void this.runPipeline(true);
 	}
 
 	togglePause(): void {
@@ -710,13 +757,14 @@ export default class ScuttlebuttPlugin extends Plugin {
 
 	// ---- pipeline --------------------------------------------------------
 
-	async runPipeline(): Promise<void> {
+	async runPipeline(keepOptions = false): Promise<void> {
 		if (this.isBusy()) {
 			new Notice('A transcription or summary is already running.');
 			return;
 		}
 		const s = this.session;
 		if (s.audioData && !(await this.mayRetranscribe(s))) return;
+		if (!keepOptions) this.takeRunOptions(s);
 		const ok = await this.transcribeStep(s);
 		if (!ok || this.session !== s) return;
 
@@ -750,6 +798,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 			return;
 		}
 		if (!(await this.mayRetranscribe(s))) return;
+		this.takeRunOptions(s);
 		const ok = await this.transcribeStep(s);
 		if (!ok || this.session !== s) return;
 		this.setStatus(s, s.summary ? 'ready' : 'recorded');
@@ -883,6 +932,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 			if (!(await this.confirmReplaceText('summary'))) return;
 			if (this.session !== s || this.isBusy() || this.refuseWhileCapturing()) return;
 		}
+		this.takeRunOptions(s);
 		await this.summarizeInternal(s);
 	}
 
@@ -903,7 +953,14 @@ export default class ScuttlebuttPlugin extends Plugin {
 			new Notice('Summarize or transcribe first.');
 			return;
 		}
-		if (s.status === 'summarizing' || s.status === 'transcribing') return;
+		if (this.isBusy()) {
+			new Notice('Wait for the current step to finish, or cancel it first.');
+			return;
+		}
+		this.takeRunOptions(s);
+		// The inputs stay usable during the request, so note what they held when it started.
+		const titleBefore = s.title;
+		const tagsBefore = [...s.tags];
 		const controller = new AbortController();
 		this.activeController = controller;
 		this.setStatus(s, 'summarizing');
@@ -912,16 +969,33 @@ export default class ScuttlebuttPlugin extends Plugin {
 		try {
 			// A blank result keeps what is there.
 			let updated = false;
+			// Set when something the user did during the request was preserved.
+			let kept: string | null = null;
 			if (piece === 'title') {
 				const title = await this.ai.generateTitle(basis, controller.signal, s.reasoningEffort);
 				if (title.trim()) {
-					s.title = title;
+					if (s.title === titleBefore) s.title = title;
+					else kept = 'Kept the title you typed while a new one was being generated.';
 					updated = true;
 				}
 			} else {
 				const tags = await this.ai.generateTags(s.title, basis, this.getVaultTags(), controller.signal, s.reasoningEffort);
 				if (tags.length > 0) {
-					s.tags = tags;
+					const lower = (list: string[]) => new Set(list.map((t) => t.toLowerCase()));
+					const before = lower(tagsBefore);
+					const now = lower(s.tags);
+					const added = s.tags.filter((t) => !before.has(t.toLowerCase()));
+					const removed = new Set([...before].filter((t) => !now.has(t)));
+					const next = mergeTags(
+						tags.filter((t) => !removed.has(t.toLowerCase())),
+						added,
+						added.length
+					);
+					// Nothing left only if every suggestion was one the user just removed.
+					if (next.length > 0) s.tags = next;
+					if (added.length > 0 || removed.size > 0) {
+						kept = 'Kept the tag changes you made while tags were being generated.';
+					}
 					updated = true;
 				}
 			}
@@ -934,8 +1008,11 @@ export default class ScuttlebuttPlugin extends Plugin {
 				return;
 			}
 			this.setStatus(s, 'ready');
-			this.setProgress(s, piece === 'title' ? 'Title updated.' : 'Tags updated.', 100);
+			// A kept title means nothing changed, so don't claim it did.
+			const unchanged = piece === 'title' && kept !== null;
+			this.setProgress(s, unchanged ? '' : piece === 'title' ? 'Title updated.' : 'Tags updated.', 100);
 			this.refreshViews();
+			if (kept) new Notice(kept);
 			window.setTimeout(() => this.clearProgressIfIdle(s), 3000);
 		} catch (err) {
 			if (this.session !== s) return;
@@ -1010,6 +1087,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 					this.finishCancelled(s);
 					return;
 				}
+				// The reply may be sitting in the thinking, so leave it where it can be read.
+				if (err instanceof ThinkingOnlyError) s.reasoning = err.reasoning;
 				s.error = errorMessage(err);
 				this.setStatus(s, 'error');
 				this.setProgress(s, '', 0);
@@ -1187,7 +1266,6 @@ export default class ScuttlebuttPlugin extends Plugin {
 				void this.recovery.remove(s.recoveryId);
 				s.recoveryId = null;
 			}
-			if (this.session !== s) return;
 			this.setStatus(s, 'ready');
 			this.setProgress(s, 'Saved ✓', 100);
 			this.refreshViews();
@@ -1198,11 +1276,6 @@ export default class ScuttlebuttPlugin extends Plugin {
 			}
 			window.setTimeout(() => this.clearProgressIfIdle(s), 4000);
 		} catch (err) {
-			// A failed save is reported even after the user has moved on: they think it is saved.
-			if (this.session !== s) {
-				new Notice(`Could not save the note for "${s.title.trim() || 'Meeting'}": ${errorMessage(err)}`, 10000);
-				return;
-			}
 			s.error = 'Could not save note: ' + errorMessage(err);
 			this.setStatus(s, 'error');
 			this.setProgress(s, '', 0);
