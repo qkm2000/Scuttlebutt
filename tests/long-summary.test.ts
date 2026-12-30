@@ -67,6 +67,8 @@ test('a long transcript is read in parts, losing nothing, and then summarized', 
 		const parts = asked.filter((a) => isPart(a) && a.system.length + a.user.length <= 9000);
 		assert.equal(r.summary, 'final');
 		assert.equal(r.parts, parts.length);
+		// Only the last part may be small.
+		assert.ok(parts.slice(0, -1).every((p) => p.user.length > 3000), parts.map((p) => p.user.length).join());
 		const seen = parts.map((a) => a.user).join('\n');
 		for (let i = 0; i < 1000; i++) assert.ok(seen.includes(`line number ${i}.`), `line ${i}`);
 		const last = asked[asked.length - 1];

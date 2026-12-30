@@ -81,9 +81,8 @@ async function takeNotesInParts<R>(text: string, steps: Steps<R>): Promise<strin
 			if (!(err instanceof ContextLengthError)) throw err;
 			if (part.length <= SMALLEST_PART) throw new Error(TOO_LONG);
 			// The rest is most likely too long as well, so split all of it again.
-			const rest = queue.splice(notes.length);
-			const size = Math.max(SMALLEST_PART, Math.ceil(part.length / 2));
-			for (const p of rest) queue.push(...splitText(p, size));
+			const rest = queue.splice(notes.length).join('\n');
+			queue.push(...splitText(rest, Math.max(SMALLEST_PART, Math.ceil(part.length / 2))));
 		}
 	}
 	return notes;

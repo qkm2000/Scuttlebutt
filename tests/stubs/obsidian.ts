@@ -144,7 +144,7 @@ export class FakeEl {
 
 export const Platform = { isWin: false, isMacOS: true };
 export class Notice {
-	constructor(message: unknown, duration?: number) {
+	constructor(message: unknown) {
 		notices.push(String(message));
 	}
 }
