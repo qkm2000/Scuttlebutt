@@ -95,7 +95,8 @@ Saving
 - Saving again reuses the audio file already written, and the command asks Replace or
   New like the sidebar button does.
 - A note, audio file or context note that is renamed or moved is still found.
-- Audio files with "#" in their path play in the note.
+- An audio file with "#" in its path plays in the note. Obsidian can't embed one, so a
+  copy is saved to your audio folder.
 - Long titles in Chinese, Japanese and similar scripts no longer make saving fail on
   some systems.
 - Saving works when a folder exists with different capitalisation.

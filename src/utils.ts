@@ -438,11 +438,12 @@ export function sanitizeGenerated(text: string): string {
 	);
 }
 
-/** The embed that plays `path` in a note. Wikilinks can't hold some characters, notably `#`. */
-export function audioEmbed(path: string): string {
-	if (!/[#^|[\]]/.test(path)) return `![[${path}]]`;
-	const encoded = encodeURI(path).replace(/[#?()[\]]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-	return `![](${encoded})`;
+/** The embed that plays `path` in a note, or null: Obsidian can't embed a path with `#` in any form. */
+export function audioEmbed(path: string): string | null {
+	if (path.includes('#')) return null;
+	if (!path.includes('|')) return `![[${path}]]`;
+	// A wikilink would read what follows `|` as a display size.
+	return `![](${encodeURI(path).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'))})`;
 }
 
 /** Build a multipart/form-data body for requestUrl (which has no FormData support). */

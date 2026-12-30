@@ -156,12 +156,24 @@ test('renaming or moving files keeps the meeting pointing at them', async () => 
 	assert.deepEqual(s.contextFiles, ['Meetings/notes.md', 'Callsign.md']);
 });
 
-test('the audio embed works for a path with "#"', async () => {
+test('vault audio is linked where it is, but copied when "#" in its path rules out an embed', async () => {
 	const env = await setup();
 	const s = reviewed(env);
-	s.audioSourcePath = 'Calls/Client #3.m4a';
-	await env.plugin.saveNote();
-	assert.match(env.vault.contents.get(s.savedNotePath!)!, /!\[\]\(Calls\/Client%20%233\.m4a\)/);
+	s.audioRecorded = false;
+	const save = async (path: string) => {
+		s.audioSourcePath = path;
+		await env.plugin.saveNote();
+		return env.vault.contents.get(s.savedNotePath!)!;
+	};
+	assert.match(await save('Calls/a.m4a'), /!\[\[Calls\/a\.m4a\]\]/);
+	assert.equal(s.savedAudioPath, null);
+	env.plugin.settings.saveAudio = false;
+	assert.match(await save('Calls/Client #3.m4a'), /Audio: `Calls\/Client #3\.m4a`/);
+	env.plugin.settings.saveAudio = true;
+	const note = await save('Calls/Client #3.m4a');
+	const copy = String(s.savedAudioPath);
+	assert.doesNotMatch(copy, /#|null/);
+	assert.ok(note.includes(`![[${copy}]]`));
 });
 
 test('Replace keeps the creation date and properties the plugin did not write', async () => {

@@ -72,7 +72,9 @@ export class NoteWriter {
 			if (s.savedAudioPath && !(await this.plugin.app.vault.adapter.exists(s.savedAudioPath))) {
 				s.savedAudioPath = null;
 			}
-			if (audio && !s.audioSourcePath && !s.savedAudioPath) {
+			// A file already in the vault is linked, not copied, unless its path can't be embedded.
+			const linkable = s.audioSourcePath !== null && audioEmbed(s.audioSourcePath) !== null;
+			if (audio && !linkable && !s.savedAudioPath) {
 				// Without a transcript the audio is the meeting, and the recovery copy goes below.
 				const onlyCopy = s.audioRecorded && (!s.transcript.trim() || s.generatedTranscript === null);
 				if (this.plugin.settings.saveAudio || onlyCopy) {
@@ -158,8 +160,8 @@ export class NoteWriter {
 
 		const parts: string[] = [];
 		// Read here, not earlier: the file may have been renamed while the save was running.
-		const audioPath = s.audioSourcePath ?? s.savedAudioPath;
-		if (audioPath) parts.push(audioEmbed(audioPath), '');
+		const audioPath = s.savedAudioPath ?? s.audioSourcePath;
+		if (audioPath) parts.push(audioEmbed(audioPath) ?? `Audio: \`${audioPath}\``, '');
 
 		this.syncHeading(s);
 		parts.push(s.summary.trim() || '*No summary generated.*');

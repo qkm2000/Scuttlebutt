@@ -316,8 +316,9 @@ test('sanitizeGenerated: ordinary Markdown is untouched', () => {
 	assert.equal(sanitizeGenerated(text), text);
 });
 
-test('audioEmbed: a path a wikilink cannot hold becomes an encoded Markdown embed', () => {
-	assert.equal(audioEmbed('Audio/2026-01-01 a.webm'), '![[Audio/2026-01-01 a.webm]]');
-	assert.equal(audioEmbed('Calls/Client #3 (a).m4a'), '![](Calls/Client%20%233%20%28a%29.m4a)');
-	assert.equal(audioEmbed('Calls/50% [x].m4a'), '![](Calls/50%25%20%5Bx%5D.m4a)');
+// What each form does was checked in real Obsidian.
+test('audioEmbed: only forms that Obsidian can play', () => {
+	assert.equal(audioEmbed('Audio/2026-01-01 [a] 50%?.webm'), '![[Audio/2026-01-01 [a] 50%?.webm]]');
+	assert.equal(audioEmbed('Calls/Bob | Ann (a).m4a'), '![](Calls/Bob%20%7C%20Ann%20%28a%29.m4a)');
+	assert.equal(audioEmbed('Calls/Client #3.m4a'), null);
 });
