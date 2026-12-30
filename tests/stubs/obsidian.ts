@@ -11,6 +11,9 @@ export const http: { handler: (opts: unknown) => Promise<unknown> } = {
 
 type ElOptions = string | { text?: string; cls?: string | string[]; value?: string; attr?: Record<string, string> };
 
+/** Stands in for the document: what has focus. */
+export const fakeDocument = { activeElement: null as FakeEl | null };
+
 export class FakeEl {
 	children: FakeEl[] = [];
 	parent: FakeEl | null = null;
@@ -47,10 +50,68 @@ export class FakeEl {
 		return [...(match(this) ? [this] : []), ...this.children.flatMap((c) => c.all(match))];
 	}
 	remove(): void {
+		this.blurOnRemoval();
+		this.detach();
+	}
+	private detach(): void {
 		if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+		this.parent = null;
+	}
+	/** As in Chromium: removing the focused element blurs it, there and then. */
+	private blurOnRemoval(): void {
+		const active = fakeDocument.activeElement;
+		if (!active || !this.all((e) => e === active).length) return;
+		fakeDocument.activeElement = null;
+		active.onblur?.();
 	}
 	insertBefore(el: FakeEl): void {
+		this.appendChild(el);
+	}
+	appendChild(el: FakeEl): void {
+		el.detach();
+		el.parent = this;
 		this.children.push(el);
+	}
+	get parentElement(): FakeEl | null {
+		return this.parent;
+	}
+	get ownerDocument() {
+		return fakeDocument;
+	}
+	get tagName(): string {
+		return this.tag.toUpperCase();
+	}
+	onblur: (() => void) | null = null;
+	onkeydown: ((e: unknown) => void) | null = null;
+	oninput: (() => void) | null = null;
+	ontoggle: (() => void) | null = null;
+	open = false;
+	scrollTop = 0;
+	scrollHeight = 0;
+	clientHeight = 0;
+	selectionStart = 0;
+	selectionEnd = 0;
+	paused = true;
+	ended = false;
+	src = '';
+	plays = 0;
+	focus(): void {
+		if (this.disabled) return;
+		const old = fakeDocument.activeElement;
+		fakeDocument.activeElement = this;
+		if (old !== this) old?.onblur?.();
+	}
+	setSelectionRange(start: number, end: number): void {
+		this.selectionStart = start;
+		this.selectionEnd = end;
+	}
+	pause(): void {
+		this.paused = true;
+	}
+	play(): Promise<void> {
+		this.plays++;
+		this.paused = false;
+		return Promise.resolve();
 	}
 	setAttr(name: string, value: string): void {
 		this.attrs[name] = value;
@@ -71,7 +132,7 @@ export class FakeEl {
 		this.text = text;
 	}
 	empty(): void {
-		this.children = [];
+		for (const child of [...this.children]) child.remove();
 	}
 	addClass(): void {}
 	removeClass(): void {}
@@ -146,7 +207,16 @@ export class ItemView {
 	contentEl = new FakeEl();
 	registerInterval(): void {}
 }
-export class Setting {}
+export { Setting } from './setting';
+export class Component {
+	static live = 0;
+	load(): void {
+		Component.live++;
+	}
+	unload(): void {
+		Component.live--;
+	}
+}
 export class TFile {
 	path = '';
 	name = '';
