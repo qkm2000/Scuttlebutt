@@ -45,7 +45,9 @@ Then enable it in **Settings → Community plugins → Scuttlebutt**, and click 
 
 ## Configure
 
-Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure the error is shown and your saved model is kept.
+Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure the error is shown and your saved model is kept. If the server doesn't list its models, type the name.
+
+For speaker labels, use a transcription server that supports diarization, such as [whisperx-api-server](https://github.com/Nyralei/whisperx-api-server), and turn on **Identify speakers**.
 
 - **Transcription** — your Whisper/vLLM server, e.g. `http://localhost:8000/v1`
 - **Summary** — your LLM/vLLM server, e.g. `http://localhost:8001/v1`

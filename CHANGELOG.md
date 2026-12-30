@@ -4,6 +4,26 @@ All notable changes to Scuttlebutt are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - Unreleased
+
+Better support for WhisperX servers. Based on work by
+[@spades1404](https://github.com/spades1404) in
+[#6](https://github.com/qkm2000/Scuttlebutt/pull/6).
+
+### Added
+
+- A model name can be typed as well as picked, for servers that don't list their models.
+  "Test" keeps a name you typed and tells you when the server doesn't list it.
+- "Test" can read the model list of a
+  [WhisperX API server](https://github.com/Nyralei/whisperx-api-server), and selects the
+  server's default model when you have not chosen one.
+- A "Default tags" setting: the tags suggested when none in your vault fit.
+
+### Fixed
+
+- Speaker labels from a WhisperX API server are shown. They were dropped, with a notice
+  that the server had returned none.
+
 ## [1.3.0] - Lifeline (2026-12-30)
 
 A big safety and bugfix release. The goal: Scuttlebutt should never lose a meeting,

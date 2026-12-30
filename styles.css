@@ -961,6 +961,11 @@
 	text-overflow: ellipsis;
 }
 
+/* the model name box and dropdown stack when there is no room for both */
+.mh-model-setting .setting-item-control {
+	flex-wrap: wrap;
+}
+
 /* collapsible advanced section (e.g. token budgets), collapsed by default */
 .mh-collapsible {
 	margin: 8px 0 4px;

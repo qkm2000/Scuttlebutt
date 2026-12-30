@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { media, setup } from './harness';
-import { FakeEl, fakeDocument, notices } from './stubs/obsidian';
+import { FakeEl, fakeDocument, http, notices } from './stubs/obsidian';
 import { Setting as Rows } from './stubs/setting';
 import { ScuttlebuttSettingTab } from '../src/settings-tab';
 
@@ -73,4 +73,46 @@ test('settings tabs have roles and move with the arrow keys', async () => {
 	assert.equal(output.attrs.tabindex, '0');
 	assert.equal(general.attrs.tabindex, '-1');
 	assert.equal(fakeDocument.activeElement, output);
+});
+
+test('a model name can be typed, and survives a test that does not list it', async () => {
+	const { env, rows } = await settingsTab();
+	const s = env.plugin.settings;
+	const row = rows('Model')[0];
+	const press = async () => rows('Test connection')[0].button!.press();
+	const list = (...ids: string[]) => {
+		http.handler = async () => ({ status: 200, text: '', json: { data: ids.map((id) => ({ id })) } });
+	};
+	s.sttModel = '';
+	s.sttModels = [];
+	await row.text!.type(' my-model ');
+	assert.equal(s.sttModel, 'my-model');
+
+	list('a', 'b');
+	await press();
+	assert.equal(s.sttModel, 'my-model');
+	assert.equal(row.text!.inputEl.value, 'my-model');
+	assert.equal(row.dropdown!.inputEl.value, '');
+	assert.equal(row.dropdown!.disabled, false);
+
+	// The hint row is not a model.
+	await row.dropdown!.type('');
+	assert.equal(s.sttModel, 'my-model');
+	await row.dropdown!.type('b');
+	assert.equal(s.sttModel, 'b');
+	assert.equal(row.text!.inputEl.value, 'b');
+
+	// Picked from a list, so another server's list replaces it.
+	list('c', 'd');
+	await press();
+	assert.equal(s.sttModel, 'c');
+	assert.equal(row.text!.inputEl.value, 'c');
+});
+
+test('default tags are edited as a list and cleaned up', async () => {
+	const { env, rows } = await settingsTab();
+	await rows('Default tags')[0].text!.type('#Sales, user research, ,Sales,');
+	assert.deepEqual(env.plugin.settings.defaultTags, ['Sales', 'user-research']);
+	await rows('Default tags')[0].text!.type('');
+	assert.deepEqual(env.plugin.settings.defaultTags, []);
 });

@@ -290,11 +290,18 @@ function segmentHasSpeaker(seg: unknown): boolean {
 	return isRecord(seg) && !!seg.speaker;
 }
 
+/** The segments of a reply. The WhisperX API server nests them: `{segments: {segments: [...]}}`. */
+function segmentList(data: JsonRecord): unknown[] | null {
+	if (Array.isArray(data.segments)) return data.segments as unknown[];
+	const nested = isRecord(data.segments) ? data.segments.segments : null;
+	return Array.isArray(nested) ? (nested as unknown[]) : null;
+}
+
 /** True if a transcription response body carries any per-segment speaker labels. */
 export function responseHasSpeakers(rawText: string): boolean {
 	try {
 		const data: unknown = JSON.parse(rawText);
-		return isRecord(data) && Array.isArray(data.segments) && data.segments.some(segmentHasSpeaker);
+		return isRecord(data) && !!segmentList(data)?.some(segmentHasSpeaker);
 	} catch {
 		return false;
 	}
@@ -314,7 +321,7 @@ export function parseTranscriptResponse(rawText: string): string {
 	}
 	if (typeof data === 'string') return data.trim();
 	if (!isRecord(data)) return rawText.trim();
-	const segments = Array.isArray(data.segments) ? data.segments : null;
+	const segments = segmentList(data);
 	// Speaker-labeled segments (diarization) take priority — otherwise we'd flatten
 	// the transcript and lose the "who said what" the diarizer worked to produce.
 	const turns = segments && segments.some(segmentHasSpeaker) ? formatDiarizedSegments(segments) : '';

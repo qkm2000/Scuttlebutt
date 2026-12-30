@@ -322,3 +322,19 @@ test('audioEmbed: only forms that Obsidian can play', () => {
 	assert.equal(audioEmbed('Calls/Bob | Ann (a).m4a'), '![](Calls/Bob%20%7C%20Ann%20%28a%29.m4a)');
 	assert.equal(audioEmbed('Calls/Client #3.m4a'), null);
 });
+
+test('speaker turns are read from segments nested the way the WhisperX API server sends them', () => {
+	const reply = (segments: unknown[]) =>
+		JSON.stringify({ text: 'hello\nhi', language: 'en', segments: { segments, word_segments: [{ word: 'hello', speaker: 'SPEAKER_00' }] } });
+	const labelled = reply([
+		{ text: ' hello', speaker: 'SPEAKER_00' },
+		{ text: ' hi', speaker: 'SPEAKER_01' },
+	]);
+	assert.equal(responseHasSpeakers(labelled), true);
+	assert.equal(parseTranscriptResponse(labelled), 'Speaker 1: hello\nSpeaker 2: hi');
+	const plain = reply([{ text: 'hello' }]);
+	assert.equal(responseHasSpeakers(plain), false);
+	assert.equal(parseTranscriptResponse(plain), 'hello\nhi');
+	assert.equal(responseHasSpeakers('{"text":"a","segments":{}}'), false);
+	assert.equal(parseTranscriptResponse('{"text":"a","segments":{}}'), 'a');
+});

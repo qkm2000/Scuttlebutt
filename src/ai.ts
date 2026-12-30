@@ -157,42 +157,63 @@ export interface TestResult {
 	models: ModelOption[];
 }
 
+/**
+ * The models in a reply: `{data: [{id}]}` (OpenAI), `{models: [...]}` (WhisperX API server) or a
+ * bare list, of records or plain names. A default the server names comes first.
+ */
+function parseModels(data: unknown): ModelOption[] {
+	const rec = isRecord(data) ? data : {};
+	const list = [data, rec.data, rec.models].find((l): l is unknown[] => Array.isArray(l)) ?? [];
+	const ids = list.map((m) => (typeof m === 'string' ? m : isRecord(m) ? str(m.id) || str(m.name) : ''));
+	if (typeof rec.default === 'string') ids.unshift(rec.default);
+	return [...new Set(ids)].filter(Boolean).map((id) => ({ id, name: id }));
+}
+
+/** Where a server may list its models: the OpenAI route, then the WhisperX API server's own. */
+function modelRoutes(endpoint: string): string[] {
+	const root = /^(.*)\/v1\/*$/.exec(endpoint.trim())?.[1];
+	const own = root ? [joinUrl(root, 'models/catalog'), joinUrl(root, 'models/list')] : [];
+	return [joinUrl(endpoint, 'models'), ...own];
+}
+
 export async function testEndpoint(endpoint: string, apiKey: string): Promise<TestResult> {
 	if (!endpoint || !endpoint.trim()) {
 		return { ok: false, message: 'No endpoint URL set', models: [] };
 	}
+	// Without these a cached reply can report success or failure for an old URL or key.
+	const headers: Record<string, string> = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
+	if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+	const fail = (message: string): TestResult => ({ ok: false, message, models: [] });
+	let missing: TestResult | null = null;
 	try {
-		// Without these a cached reply can report success or failure for an old URL or key.
-		const headers: Record<string, string> = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
-		if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-		const resp = await withTimeout(
-			requestUrl({ url: joinUrl(endpoint, 'models'), method: 'GET', headers, throw: false }),
-			TEST_TIMEOUT,
-			'Test'
-		);
-		if (resp.status < 200 || resp.status >= 300) {
-			return { ok: false, message: `HTTP ${resp.status}: ${truncate(resp.text, 120)}`, models: [] };
+		for (const url of modelRoutes(endpoint)) {
+			const resp = await withTimeout(
+				requestUrl({ url, method: 'GET', headers, throw: false }),
+				TEST_TIMEOUT,
+				'Test'
+			);
+			// Only a missing route is worth trying elsewhere. The first one is the one to report.
+			if (resp.status === 404 || resp.status === 405) {
+				missing ??= fail(`HTTP ${resp.status}: ${truncate(resp.text, 120)}`);
+				continue;
+			}
+			if (resp.status < 200 || resp.status >= 300) {
+				return missing ?? fail(`HTTP ${resp.status}: ${truncate(resp.text, 120)}`);
+			}
+			let data: unknown;
+			try {
+				data = resp.json;
+			} catch {
+				return missing ?? fail('Endpoint replied but not with JSON — check the URL ends in /v1');
+			}
+			const list = parseModels(data);
+			if (list.length === 0) return fail('Connected, but the server listed no models. You can type the name in.');
+			return { ok: true, message: `${list.length} model${list.length === 1 ? '' : 's'} available`, models: list };
 		}
-		let data: unknown;
-		try {
-			data = resp.json;
-		} catch {
-			return { ok: false, message: 'Endpoint replied but not with JSON — check the URL ends in /v1', models: [] };
-		}
-		const rawList = isRecord(data) && Array.isArray(data.data) ? (data.data as unknown[]) : [];
-		const list: ModelOption[] = rawList
-			.map((m) => {
-				const id = isRecord(m) ? str(m.id) : '';
-				return { id, name: id };
-			})
-			.filter((m) => m.id);
-		if (list.length === 0) {
-			return { ok: false, message: 'Connected, but the server listed no models', models: [] };
-		}
-		return { ok: true, message: `${list.length} model${list.length === 1 ? '' : 's'} available`, models: list };
 	} catch (err) {
-		return { ok: false, message: errorMessage(err), models: [] };
+		return missing ?? fail(errorMessage(err));
 	}
+	return missing ?? fail('The server has no model list');
 }
 
 export class AIService {
@@ -203,7 +224,7 @@ export class AIService {
 			throw new Error('Transcription endpoint is not set. Open Settings → Scuttlebutt.');
 		}
 		if (!this.settings.sttModel) {
-			throw new Error('No transcription model selected. Test the endpoint in Settings and pick a model.');
+			throw new Error('No transcription model selected. Test the endpoint in Settings and pick a model, or type its name.');
 		}
 	}
 
@@ -212,7 +233,7 @@ export class AIService {
 			throw new Error('Summary endpoint is not set. Open Settings → Scuttlebutt.');
 		}
 		if (!this.settings.llmModel) {
-			throw new Error('No summary model selected. Test the endpoint in Settings and pick a model.');
+			throw new Error('No summary model selected. Test the endpoint in Settings and pick a model, or type its name.');
 		}
 	}
 
@@ -662,7 +683,7 @@ export class AIService {
 			`You are an intelligent tagging assistant. Suggest 3–5 concise, specific tags for a meeting note.\n\n` +
 			`## How to choose (in this order)\n` +
 			`1. FIRST review the user's existing vault tags (listed in the prompt). Reuse any that genuinely fit the content, and return them EXACTLY as written — same spelling and case.\n` +
-			`2. Only for aspects no existing tag covers, consider these defaults: [${defaults}].\n` +
+			`2. Only for aspects no existing tag covers, consider these defaults: [${defaults || 'none'}].\n` +
 			`3. Only invent a brand-new tag when neither an existing tag nor a default fits.\n\n` +
 			`## Rules\n` +
 			`- Return 3 to 5 tags total.\n` +
