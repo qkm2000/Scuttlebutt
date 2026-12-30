@@ -67,7 +67,7 @@ The pure logic lives in three modules:
 - `src/webm.ts` - writes the length into a finished WebM recording, which `MediaRecorder` leaves out.
 - `src/session-guard.ts` - decides whether replacing the current meeting would lose work.
 
-`src/recovery.ts` keeps a copy of each recording in IndexedDB until its note is saved. Obsidian- and DOM-dependent code lives mainly in `src/main.ts`, `src/view.ts`, `src/recorder.ts` and `src/settings-tab.ts`.
+`src/recovery.ts` keeps a copy of each recording in IndexedDB until its note is saved. Obsidian- and DOM-dependent code lives mainly in `src/main.ts` (lifecycle, commands and the current session), `src/capture.ts`, `src/pipeline.ts`, `src/note-writer.ts`, `src/recovery-flow.ts`, `src/settings-store.ts`, `src/view.ts`, `src/recorder.ts` and `src/settings-tab.ts`.
 
 The tests include plugin-level ones that run the shipped plugin, sidebar and recorder against a stub of the Obsidian API (`tests/stubs/obsidian.ts`) and a fake microphone, vault and AI server (`tests/harness.ts`). The two recovery stores share one contract test, using `fake-indexeddb`. They do not replace a check in real Obsidian.
 

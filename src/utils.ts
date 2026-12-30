@@ -3,7 +3,7 @@
  *
  * Everything here is free of the `obsidian` runtime and of DOM/`window` access,
  * so it can be unit-tested with Node's built-in test runner. Keep it that way:
- * anything that touches the Obsidian API or the DOM belongs in main.ts.
+ * anything that touches the Obsidian API or the DOM belongs elsewhere.
  */
 
 /** Join a base URL and a path with exactly one slash between them. */
