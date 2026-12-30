@@ -65,6 +65,14 @@ export class ScuttlebuttView extends ItemView {
 		}
 	}
 
+	/** Add a participant or tag that was typed but not confirmed with Enter. */
+	commitPending(): void {}
+
+	/** True while the user is typing in one of this view's fields. */
+	isEditing(): boolean {
+		return false;
+	}
+
 	private startTimer(): void {
 		if (this.timer !== null) return;
 		this.timer = window.setInterval(() => this.updateTimer(), 1000);

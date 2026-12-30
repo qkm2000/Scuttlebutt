@@ -50,6 +50,16 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	});
 }
 
+/** The server answered with an error status. */
+export class HttpError extends Error {
+	constructor(
+		message: string,
+		readonly status: number
+	) {
+		super(message);
+	}
+}
+
 /** The server answered and said no. Sending the same request without streaming would not help. */
 class ServerError extends Error {}
 
@@ -249,7 +259,7 @@ export class AIService {
 			signal
 		);
 		if (resp.status < 200 || resp.status >= 300) {
-			throw new Error(`Transcription failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`);
+			throw new HttpError(`Transcription failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`, resp.status);
 		}
 		return { text: parseTranscriptResponse(resp.text), hasSpeakers: responseHasSpeakers(resp.text) };
 	}

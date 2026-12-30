@@ -383,6 +383,45 @@ export function structureSummary(summary: string, headingText: string): string {
 	return lines.join('\n').trim();
 }
 
+// Languages that are only ever displayed. Any other name may belong to a plugin that runs the
+// block (dataviewjs, say), and Mermaid diagrams can load remote images.
+const PLAIN_CODE_LANGUAGES = new Set(
+	(
+		'text txt plaintext md markdown json yaml yml toml ini csv xml html css diff sql bash sh shell zsh ' +
+		'powershell js javascript ts typescript python py java kotlin swift go rust ruby php c cpp csharp'
+	).split(' ')
+);
+
+/**
+ * Make text from a model or transcription server inert before it is previewed or saved. The
+ * people and documents behind a meeting can steer that text, and Obsidian would load its images
+ * (leaking whatever is in the URL), render its HTML and let other plugins run its code.
+ *
+ * A space is enough to stop each of these. It is added inside code too: telling code from text
+ * exactly as Obsidian does is hard, and getting it wrong would let something through.
+ */
+export function sanitizeGenerated(text: string): string {
+	return (
+		text
+			// Images and embeds: ![alt](url), ![alt][ref], ![[file]]
+			.replace(/!(?=\[)/g, '! ')
+			// HTML and <% template %> tags, but not <https://...> links
+			.replace(/<(?=[a-z/!?%])(?!(?:https?:\/\/|mailto:)[^\s<>]*>)/gi, '< ')
+			.replace(/(`{3,}|~{3,})([^\S\n]*)([^\s`~]+)/g, (all: string, fence: string, gap: string, lang: string) =>
+				PLAIN_CODE_LANGUAGES.has(lang.toLowerCase()) ? all : `${fence}${gap}text`
+			)
+			// Dataview's inline queries: `= ...` and `$= ...`
+			.replace(/(`\s*)(?=\$?=)/g, '$1\\')
+	);
+}
+
+/** The embed that plays `path` in a note. Wikilinks can't hold some characters, notably `#`. */
+export function audioEmbed(path: string): string {
+	if (!/[#^|[\]]/.test(path)) return `![[${path}]]`;
+	const encoded = encodeURI(path).replace(/[#?()[\]]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+	return `![](${encoded})`;
+}
+
 /** Build a multipart/form-data body for requestUrl (which has no FormData support). */
 export function buildMultipart(
 	fields: Record<string, string>,
