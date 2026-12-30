@@ -175,6 +175,8 @@ test('leftovers are offered newest first; Later keeps, Delete removes', async ()
 	modals[0].close(); // Esc means Later
 	await settle();
 	click('Delete');
+	await settle();
+	click('Delete'); // confirm
 	await offering;
 	assert.deepEqual([...env.store.recordings.keys()], ['newer']);
 });

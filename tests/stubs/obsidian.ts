@@ -193,6 +193,7 @@ export class Plugin {
 		return new FakeEl();
 	}
 	registerInterval(): void {}
+	registerEvent(): void {}
 }
 
 export class PluginSettingTab {
@@ -232,4 +233,11 @@ export function requestUrl(opts: unknown): Promise<unknown> {
 }
 export function moment(): { format(): string } {
 	return { format: () => 'some date' };
+}
+/** Enough to tell properties from garbage: an unclosed bracket or quote is an error. */
+export function parseYaml(yaml: string): unknown {
+	for (const line of yaml.split('\n')) {
+		if (/: *\[[^\]]*$|: *"[^"]*$/.test(line)) throw new Error('YAMLParseError');
+	}
+	return yaml.trim() ? {} : null;
 }

@@ -67,6 +67,9 @@ export class FakeRecorder {
 
 export const media = {
 	mic: new FakeStream(),
+	loopback: new FakeStream(),
+	/** What the last loopback request asked for. */
+	loopbackAudio: null as Record<string, unknown> | null,
 	deny: false,
 	/** Errors for the next getUserMedia calls, in order. */
 	failures: [] as Error[],
@@ -107,7 +110,9 @@ Object.defineProperty(globalThis, 'navigator', {
 				const failure = media.failures.shift();
 				if (failure) throw failure;
 				if (media.deny) throw new Error('Permission denied');
-				return c.audio.deviceId?.exact === 'loopback' ? new FakeStream() : media.mic;
+				if (c.audio.deviceId?.exact !== 'loopback') return media.mic;
+				media.loopbackAudio = c.audio;
+				return media.loopback;
 			},
 		},
 	},
@@ -173,6 +178,28 @@ export class FakeVault {
 	async cachedRead(file: TFile): Promise<string> {
 		return this.contents.get(file.path) ?? '';
 	}
+	private renamed: ((file: TFile, oldPath: string) => void)[] = [];
+	on(_event: 'rename', fn: (file: TFile, oldPath: string) => void): object {
+		this.renamed.push(fn);
+		return {};
+	}
+	/** As the app does it: the TFile moves, then listeners hear of it. */
+	rename(oldPath: string, newPath: string): void {
+		const file = this.files.get(oldPath) ?? Object.assign(new TFile(), { path: oldPath });
+		this.files.delete(oldPath);
+		this.files.set(Object.assign(file, { path: newPath }).path, file);
+		const content = this.contents.get(oldPath);
+		if (content !== undefined) this.contents.set(newPath, content);
+		for (const fn of this.renamed) fn(file, oldPath);
+	}
+	async read(file: TFile): Promise<string> {
+		return this.contents.get(file.path) ?? '';
+	}
+	async process(file: TFile, fn: (data: string) => string): Promise<string> {
+		const next = fn(await this.read(file));
+		await this.modify(file, next);
+		return next;
+	}
 	/** Runs while a note is being written, to imitate edits made during a save. */
 	duringWrite: (() => void) | null = null;
 	getAbstractFileByPath(path: string): TFile | null {
@@ -215,13 +242,14 @@ export class Deferred<T> {
 	});
 }
 
-type Summary = { summary: string; reasoning: string; truncated?: boolean };
+type Summary = { summary: string; reasoning: string; truncated?: boolean; endedEarly?: boolean };
 interface Call<T> extends Deferred<T> {
 	signal: AbortSignal;
 	onDelta?: (answer: string, reasoning: string) => void;
 	/** The run options the request was made with. */
 	diarize?: boolean;
 	reasoning?: string;
+	input?: { date?: Date };
 }
 
 /** Every request stays pending until the test settles it; aborting rejects it. */
@@ -241,11 +269,12 @@ export class FakeAI {
 		this.transcriptions[this.transcriptions.length - 1].diarize = diarize;
 		return p;
 	}
-	summarize(_input: unknown, opts: { signal: AbortSignal; reasoning?: string; onDelta?: Call<Summary>['onDelta'] }) {
+	summarize(input: { date?: Date }, opts: { signal: AbortSignal; reasoning?: string; onDelta?: Call<Summary>['onDelta'] }) {
 		const p = this.call(this.summaries, opts.signal);
 		const call = this.summaries[this.summaries.length - 1];
 		call.onDelta = opts.onDelta;
 		call.reasoning = opts.reasoning;
+		call.input = input;
 		return p;
 	}
 	generateTitle(_basis: unknown, signal: AbortSignal): Promise<string> {
@@ -276,6 +305,7 @@ export async function setup(store = new MemoryStore(), options: SetupOptions = {
 	modals.length = 0;
 	FakeRecorder.all.length = 0;
 	media.mic = new FakeStream();
+	media.loopback = new FakeStream();
 	media.deny = false;
 	media.failures = [];
 	media.prompt = null;
@@ -285,6 +315,21 @@ export async function setup(store = new MemoryStore(), options: SetupOptions = {
 	const ready: (() => void)[] = [];
 	const app = {
 		vault,
+		// Frontmatter as `key: <json>` lines, which is all these tests write by hand.
+		fileManager: {
+			processFrontMatter: async (file: TFile, fn: (props: Record<string, unknown>) => void) => {
+				const content = vault.contents.get(file.path)!;
+				const [, block, rest] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(content)!;
+				const props: Record<string, unknown> = {};
+				for (const line of block.split('\n')) {
+					const at = line.indexOf(': ');
+					props[line.slice(0, at)] = JSON.parse(line.slice(at + 2));
+				}
+				fn(props);
+				const lines = Object.entries(props).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
+				vault.contents.set(file.path, `---\n${lines.join('\n')}\n---\n${rest}`);
+			},
+		},
 		metadataCache: {},
 		secretStorage: options.secrets ?? { getSecret: () => null, setSecret: () => {} },
 		loadLocalStorage: (k: string) => local.get(k) ?? null,

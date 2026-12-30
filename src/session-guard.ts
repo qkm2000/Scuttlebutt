@@ -1,10 +1,38 @@
 // Decides whether replacing a session would lose work. Pure (type-only imports) so it can be
 // unit-tested and so every path that replaces a session asks the same question.
-import type { MeetingSession } from './types';
+import type { MeetingSession, SessionText } from './types';
 
 /** Everything the user can produce or edit, as one comparable string. */
 export function contentFingerprint(s: MeetingSession): string {
 	return JSON.stringify([s.summary, s.transcript, s.memo, s.title, s.tags, s.participants]);
+}
+
+/** A copy of the session's text, to be stored with its recording. */
+export function sessionText(s: SessionText, summary = s.summary): SessionText {
+	return {
+		transcript: s.transcript,
+		memo: s.memo,
+		summary,
+		title: s.title,
+		tags: [...s.tags],
+		participants: [...s.participants],
+		contextFiles: [...s.contextFiles],
+		generatedSummary: s.generatedSummary,
+		generatedTranscript: s.generatedTranscript,
+		generatedHeading: s.generatedHeading,
+	};
+}
+
+export function hasText(t: SessionText): boolean {
+	return !!(
+		t.transcript ||
+		t.memo ||
+		t.summary ||
+		t.title ||
+		t.tags.length ||
+		t.participants.length ||
+		t.contextFiles.length
+	);
 }
 
 /** Audio recorded here, which exists nowhere else. An imported clip still has its source file. */

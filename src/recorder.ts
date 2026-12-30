@@ -1,5 +1,5 @@
 /** Why a recording ended without being asked to. */
-export type StopReason = 'mic-lost' | 'error';
+export type StopReason = 'mic-lost' | 'sources-lost' | 'error';
 
 export class MeetingRecorder {
 	private mediaRecorder: MediaRecorder | null = null;
@@ -13,14 +13,6 @@ export class MeetingRecorder {
 	private stopPromise: Promise<Blob> | null = null;
 	// Set while a stop() is waiting for the recorder; resolves it with the captured chunks.
 	private settleStop: (() => void) | null = null;
-
-	isRecording(): boolean {
-		return this.mediaRecorder?.state === 'recording';
-	}
-
-	isPaused(): boolean {
-		return this.mediaRecorder?.state === 'paused';
-	}
 
 	/** True while a recording exists and is either capturing or paused. */
 	isActive(): boolean {
@@ -49,8 +41,8 @@ export class MeetingRecorder {
 		onChunk?: (chunk: Blob) => void;
 		/** Called once if the recording ends without stop() being called (e.g. mic unplugged). */
 		onUnexpectedStop?: (blob: Blob, reason: StopReason) => void;
-		/** Called if the mic is lost but recording carries on with the other sources. */
-		onMicLost?: () => void;
+		/** Called if one source is lost but recording carries on with the others. */
+		onSourceLost?: (lost: string, remaining: string) => void;
 	}): Promise<{ systemAudio: boolean; micFallback?: boolean }> {
 		// A re-entrant start (double-click, ribbon + command) is a no-op — otherwise the
 		// second call orphans the first mic MediaStream, leaving the mic captured.
@@ -91,7 +83,13 @@ export class MeetingRecorder {
 			try {
 				const sysStream = await navigator.mediaDevices.getUserMedia({
 					video: false,
-					audio: { deviceId: { exact: opts.systemAudioDeviceId } },
+					// Processing is on by default and would gate or muffle the remote side.
+					audio: {
+						deviceId: { exact: opts.systemAudioDeviceId },
+						echoCancellation: false,
+						noiseSuppression: false,
+						autoGainControl: false,
+					},
 				});
 				this.sources.push(sysStream);
 				systemAudio = true;
@@ -140,7 +138,7 @@ export class MeetingRecorder {
 			opts.onChunk?.(e.data);
 		};
 		// A recorder that stops without reporting an error has lost its input.
-		let reason: StopReason = 'mic-lost';
+		let reason: StopReason = this.sources.length > 1 ? 'sources-lost' : 'mic-lost';
 		recorder.onstop = () => {
 			if (this.mediaRecorder !== recorder) return;
 			if (this.settleStop) {
@@ -159,12 +157,19 @@ export class MeetingRecorder {
 		};
 		recorder.start(1000);
 		// `ended` only fires when the device goes away, never for tracks we stop ourselves.
-		for (const track of micStream.getAudioTracks()) {
-			track.addEventListener('ended', () => {
-				if (this.mediaRecorder !== recorder) return;
-				if (this.sources.length > 1) opts.onMicLost?.();
-				else if (recorder.state !== 'inactive') recorder.stop();
-			});
+		const live = new Set(this.sources);
+		const kind = (s: MediaStream) => (s === micStream ? 'microphone' : 'system audio');
+		for (const source of this.sources) {
+			for (const track of source.getAudioTracks()) {
+				track.addEventListener('ended', () => {
+					if (this.mediaRecorder !== recorder || !live.delete(source)) return;
+					if (live.size > 0) {
+						opts.onSourceLost?.(kind(source), [...new Set([...live].map(kind))].join(' and '));
+					} else if (recorder.state !== 'inactive') {
+						recorder.stop();
+					}
+				});
+			}
 		}
 		return { systemAudio, micFallback };
 		} catch (err) {
