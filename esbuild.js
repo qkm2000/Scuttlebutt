@@ -9,7 +9,8 @@ const context = {
   external: ['obsidian'],
   format: 'cjs',
   target: 'es2018',
-  sourcemap: true,
+  // Released builds don't ship the map, so they must not point at one.
+  sourcemap: watch,
   logLevel: 'info',
 };
 
