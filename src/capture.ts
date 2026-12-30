@@ -30,7 +30,8 @@ export class Capture {
 		}
 	}
 
-	async startRecording(): Promise<void> {
+	/** Start a new meeting. Its note goes into `noteFolder`, or the notes folder from the settings. */
+	async startRecording(noteFolder: string | null = null): Promise<void> {
 		// Synchronous guard: a second call (double-click, ribbon + command) before the first
 		// resolves would start a concurrent recorder and orphan the first mic stream.
 		if (this.plugin.recorder.isActive() || this.startingRecording) return;
@@ -102,6 +103,7 @@ export class Capture {
 			session = this.plugin.freshSession();
 			session.recoveryId = recoveryId;
 			session.startedAt = startedAt;
+			session.noteFolder = noteFolder;
 			session.audioMime = this.plugin.recorder.getMimeType();
 			session.segmentStartedAt = Date.now();
 			if (result.micFallback) {

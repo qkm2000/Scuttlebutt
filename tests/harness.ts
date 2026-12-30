@@ -174,6 +174,9 @@ export class FakeVault {
 		const fold = (p: string) => (this.ignoreCase ? p.toLowerCase() : p);
 		return [...this.files.keys()].find((p) => fold(p) === fold(path));
 	}
+	getMarkdownFiles(): TFile[] {
+		return [...this.files.values()].filter((f) => f.path.endsWith('.md'));
+	}
 	getAllLoadedFiles(): TFile[] {
 		return [...this.files.values()];
 	}
@@ -319,6 +322,7 @@ export async function setup(store = new MemoryStore(), options: SetupOptions = {
 	const vault = new FakeVault();
 	const local = new Map<string, unknown>();
 	const ready: (() => void)[] = [];
+	const events = new Map<string, (...args: unknown[]) => void>();
 	const app = {
 		vault,
 		// Frontmatter as `key: <json>` lines, which is all these tests write by hand.
@@ -346,6 +350,8 @@ export async function setup(store = new MemoryStore(), options: SetupOptions = {
 			getRightLeaf: () => ({ setViewState: async () => {} }),
 			revealLeaf: async () => {},
 			openLinkText: async () => {},
+			getActiveFile: (): TFile | null => null,
+			on: (name: string, fn: (...args: unknown[]) => void) => void events.set(name, fn),
 		},
 	};
 	const plugin = new (ScuttlebuttPlugin as unknown as new (app: unknown) => ScuttlebuttPlugin)(app);
@@ -357,7 +363,7 @@ export async function setup(store = new MemoryStore(), options: SetupOptions = {
 	Object.assign(plugin.settings, { llmModel: 'model', generateTitle: false, generateTags: false });
 	const ai = new FakeAI();
 	plugin.ai = ai as unknown as ScuttlebuttPlugin['ai'];
-	return { plugin, ai, vault, store, saved };
+	return { plugin, ai, vault, store, saved, events };
 }
 
 export type Env = Awaited<ReturnType<typeof setup>>;

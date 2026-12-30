@@ -33,6 +33,7 @@ export class ScuttlebuttView extends ItemView {
 	// Where the next render should put focus, when not where it was.
 	private focusNext: string | null = null;
 	private chipCommits: (() => void)[] = [];
+	private addBtn: HTMLButtonElement | null = null;
 	private saveBtn: HTMLButtonElement | null = null;
 	// Owns the children of the rendered Markdown, so they go when it does.
 	private preview: Component | null = null;
@@ -165,6 +166,7 @@ export class ScuttlebuttView extends ItemView {
 		this.progressEl = null;
 		this.runOptionEls = null;
 		this.saveBtn = null;
+		this.addBtn = null;
 		this.chipCommits = [];
 		this.fields.clear();
 		root.addClass('mh-root');
@@ -919,14 +921,23 @@ export class ScuttlebuttView extends ItemView {
 
 	private renderActions(root: HTMLElement): void {
 		const s = this.s;
+		if (s.noteFolder !== null && !s.savedNotePath) {
+			root.createDiv({ cls: 'mh-hint', text: `Saves to folder: ${s.noteFolder}` });
+		}
 		const actions = root.createDiv('mh-actions');
 
 		const save = this.keep('save', actions.createEl('button', { cls: 'mh-primary-btn' }));
 		setIcon(save.createSpan(), 'save');
 		save.createSpan({ text: s.savedNotePath ? 'Saved ✓  Save again' : 'Save note' });
 		this.saveBtn = save;
-		this.updateSaveButton();
 		save.onclick = () => this.plugin.requestSaveNote();
+
+		const add = this.keep('add', actions.createEl('button', { cls: 'mh-ghost-btn' }));
+		setIcon(add.createSpan(), 'file-plus');
+		add.createSpan({ text: 'Add to note…' });
+		this.addBtn = add;
+		add.onclick = () => this.plugin.requestAddToNote();
+		this.updateSaveButton();
 
 		const reset = this.keep('new', actions.createEl('button', { cls: 'mh-ghost-btn mh-reset' }));
 		setIcon(reset.createSpan(), 'rotate-ccw');
@@ -944,7 +955,9 @@ export class ScuttlebuttView extends ItemView {
 
 	/** Typing can make a meeting worth saving, or not, without a render. */
 	private updateSaveButton(): void {
-		if (this.saveBtn) this.saveBtn.disabled = !canSave(this.s) || this.plugin.isBusy();
+		const disabled = !canSave(this.s) || this.plugin.isBusy();
+		if (this.saveBtn) this.saveBtn.disabled = disabled;
+		if (this.addBtn) this.addBtn.disabled = disabled;
 	}
 
 	private renderProgress(root: HTMLElement): void {

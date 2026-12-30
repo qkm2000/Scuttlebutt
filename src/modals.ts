@@ -71,20 +71,21 @@ export class RecoveryModal extends Modal {
 export class SaveChoiceModal extends Modal {
 	constructor(
 		app: App,
-		private existingPath: string,
-		private onReplace: () => void,
+		private message: string,
+		private primaryLabel: string,
+		private onPrimary: () => void,
 		private onNew: () => void
 	) {
 		super(app);
 	}
 
 	onOpen(): void {
-		this.contentEl.createEl('p', { text: `A note already exists at "${this.existingPath}".` });
+		this.contentEl.createEl('p', { text: this.message });
 		const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
-		const replace = row.createEl('button', { cls: 'mod-cta', text: 'Replace' });
-		replace.onclick = () => {
+		const primary = row.createEl('button', { cls: 'mod-cta', text: this.primaryLabel });
+		primary.onclick = () => {
 			this.close();
-			this.onReplace();
+			this.onPrimary();
 		};
 		const asNew = row.createEl('button', { text: 'New file' });
 		asNew.onclick = () => {

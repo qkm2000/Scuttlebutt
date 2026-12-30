@@ -25,6 +25,7 @@ record | import  →  transcribe  →  summarize (+ title + tags)  →  review i
 - **Context files** — pick any vault notes (agenda, prior meetings) to steer the summary.
 - **Review** everything in the sidebar: edit the summary, transcript, memo, title, and tags before saving.
 - **Save** a single note: properties (`date created`, `tags`, `participants`), the audio player, the summary, and the transcript/memo tucked into collapsible callouts.
+- **Save where you want** - right-click a folder and choose **Record meeting in this folder**, or use **Add to note…** to put the meeting at the end of a note you already have. The rest of that note is not changed.
 - **Recover** - a recording and its text are kept on this device until the note is saved, so a crash or quit does not lose the meeting. Run **Recover unsaved recordings** from the command palette at any time.
 
 ## Elegant, anarlog-style output
@@ -96,7 +97,7 @@ On **macOS**, plugins **cannot** capture system audio the way a native app (like
 
 Scuttlebutt keeps your data on your machine and your own servers. Specifically:
 
-- It **lists file names in your vault** only to power two pickers: "Pick an audio clip" (audio files) and "Add a context note" (markdown files). This listing stays local — nothing is uploaded unless you explicitly pick a file.
+- It **lists file names in your vault** only to power three pickers: "Pick an audio clip" (audio files), "Add a context note" and "Add to note…" (markdown files). This listing stays local — nothing is uploaded unless you explicitly pick a file.
 - It sends **audio** to the transcription (Whisper/vLLM) server you configure.
 - It sends the summarization server you configure what it needs to write the summary, title and tags: the **transcript, your memo, the participants, and the path and text of any context notes you choose**.
 - To reuse your tags, it also sends that server **up to 100 of the tag names in your vault**. With **tag suggestions** turned off this only happens when you press the button that regenerates the tags.

@@ -20,6 +20,8 @@ export function sessionText(s: SessionText, summary = s.summary): SessionText {
 		generatedSummary: s.generatedSummary,
 		generatedTranscript: s.generatedTranscript,
 		generatedHeading: s.generatedHeading,
+		// Missing on recordings stored by an earlier version.
+		noteFolder: s.noteFolder ?? null,
 	};
 }
 

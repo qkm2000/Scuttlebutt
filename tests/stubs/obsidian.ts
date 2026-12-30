@@ -168,7 +168,8 @@ export class Modal {
 
 export class FuzzySuggestModal<T> extends Modal {
 	setPlaceholder(_text: string): void {}
-	protected items?: T[];
+	declare getItems: () => T[];
+	declare onChooseItem: (item: T) => void;
 }
 
 export interface Command {
@@ -227,6 +228,14 @@ export class TFile {
 	path = '';
 	name = '';
 	extension = '';
+	stat = { mtime: 0 };
+}
+export class TFolder {
+	path = '';
+}
+export class MarkdownView {
+	file: TFile | null = null;
+	async save(): Promise<void> {}
 }
 export const MarkdownRenderer = { render: async () => {} };
 export function setIcon(): void {}

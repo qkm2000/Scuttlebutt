@@ -25,7 +25,7 @@ const texts = (over: Record<string, unknown> = {}) => {
 			contextFiles: s.contextFiles,
 			generatedSummary: null,
 			generatedTranscript: null,
-			generatedHeading: null,
+			generatedHeading: null, noteFolder: null,
 		},
 		over
 	);

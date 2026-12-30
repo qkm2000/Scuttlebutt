@@ -213,6 +213,8 @@ export interface MeetingSession {
 	progressPct: number;
 	savedNotePath: string | null;
 	savedFingerprint: string | null; // content as last written to a note; see session-guard.ts
+	addedSection: string | null; // when added to an existing note: the text that was added to it
+	noteFolder: string | null; // folder picked for this meeting's note; null follows the setting
 	audioRecorded: boolean; // audio was recorded here, so no source file exists elsewhere
 	recoveryId: string | null; // crash-recovery copy still held for this audio
 	startedAt: number | null; // when this audio was recorded; null for imports
@@ -236,6 +238,7 @@ export type SessionText = Pick<
 	| 'generatedSummary'
 	| 'generatedTranscript'
 	| 'generatedHeading'
+	| 'noteFolder'
 >;
 
 export function newSession(
@@ -273,6 +276,8 @@ export function newSession(
 		progressPct: 0,
 		savedNotePath: null,
 		savedFingerprint: null,
+		addedSection: null,
+		noteFolder: null,
 		audioRecorded: false,
 		recoveryId: null,
 		startedAt: null,

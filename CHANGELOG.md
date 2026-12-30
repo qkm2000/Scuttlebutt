@@ -10,9 +10,19 @@ Long meetings, better WhisperX support, and warnings that don't disappear. The s
 labels, model list, typed model names, default tags setting, Windows system audio and the
 ideas for the warnings and long meetings come from
 [@spades1404](https://github.com/spades1404) in
-[#6](https://github.com/qkm2000/Scuttlebutt/pull/6).
+[#6](https://github.com/qkm2000/Scuttlebutt/pull/6). Recording into a folder and adding to
+an existing note are ideas from [@hofster](https://github.com/hofster)'s
+[fork](https://github.com/hofster/Scuttlebutt).
+
+Planned for 1.5.0: several recordings in one meeting, also an idea from that fork.
 
 ### Added
+
+- Right-click a folder and choose "Record meeting in this folder" to have the note saved
+  there. The audio still goes to your audio folder.
+- "Add to note…" puts a meeting at the end of a note you already have. What is in the note
+  stays as it is. Saving again updates only the meeting's own section, and if you have edited
+  that section by hand, it is left alone and you are asked what to do.
 
 - Meetings that are too long for the summary model are now summarized in parts, which are
   then combined. This only happens when the server says the text is too long. Context notes

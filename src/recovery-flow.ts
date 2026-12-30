@@ -153,6 +153,7 @@ export class RecoveryFlow {
 		}
 		const next = own ? this.plugin.session : this.plugin.freshSession();
 		if (!own && text) Object.assign(next, text);
+		if (!own) next.noteFolder = rec.text?.noteFolder ?? null;
 		if (data.byteLength > 0) {
 			// The stored chunks stay as captured; only the copy in the session gets a length.
 			next.audioData = withWebmDuration(data);
