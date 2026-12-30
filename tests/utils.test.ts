@@ -172,8 +172,11 @@ test('formatDiarizedSegments merges consecutive turns and skips empties', () => 
 	assert.equal(formatDiarizedSegments([{ text: 'solo' }]), 'Unknown speaker: solo');
 });
 
-test('yamlString quotes only when needed', () => {
-	assert.equal(yamlString('Simple'), 'Simple');
+test('yamlString always emits a double-quoted scalar', () => {
+	assert.equal(yamlString('Simple'), '"Simple"');
+	for (const bare of ['true', 'null', '123', '- x', '? y', '']) assert.equal(yamlString(bare), `"${bare}"`);
+	assert.equal(yamlString('a\nb\rc\td'), '"a\\nb\\rc\\td"');
+	assert.equal(yamlString('\u0001\u007f\u0085\u2028'), '"\\u0001\\u007f\\u0085\\u2028"');
 	assert.equal(yamlString('Has: colon'), '"Has: colon"');
 	assert.equal(yamlString('quote"inside'), '"quote\\"inside"');
 	assert.equal(yamlString(' leading'), '" leading"');

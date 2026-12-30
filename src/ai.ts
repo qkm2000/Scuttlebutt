@@ -40,6 +40,38 @@ function firstChoice(data: unknown): Record<string, unknown> | undefined {
 	return isRecord(first) ? first : undefined;
 }
 
+/** Settle with `promise`, or reject as soon as `signal` aborts, for requests that can't be cancelled. */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(new DOMException('Request cancelled', 'AbortError'));
+		signal.addEventListener('abort', onAbort, { once: true });
+		void promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+	});
+}
+
+/** The server answered and said no. Sending the same request without streaming would not help. */
+class ServerError extends Error {}
+
+/** A rejected request that names streaming as the thing it can't do. */
+function refusesStreaming(message: string): boolean {
+	return /stream\w*\W[^.]{0,60}(not |un)(supported|allowed|implemented)|(not support|unsupported)[^.]{0,40}stream/i.test(
+		message
+	);
+}
+
+/** Statuses a server uses to reject parameters it doesn't know. */
+function rejectsParams(status: number): boolean {
+	return status === 400 || status === 422;
+}
+
+/** A chat reply. `truncated` means it stopped at the token limit. */
+interface Reply {
+	answer: string;
+	reasoning: string;
+	truncated: boolean;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Request'): Promise<T> {
 	if (!ms || ms <= 0) return promise;
 	return Promise.race([
@@ -65,7 +97,8 @@ export async function testEndpoint(endpoint: string, apiKey: string): Promise<Te
 		return { ok: false, message: 'No endpoint URL set', models: [] };
 	}
 	try {
-		const headers: Record<string, string> = {};
+		// Without these a cached reply can report success or failure for an old URL or key.
+		const headers: Record<string, string> = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
 		if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 		const resp = await withTimeout(
 			requestUrl({ url: joinUrl(endpoint, 'models'), method: 'GET', headers, throw: false }),
@@ -162,10 +195,10 @@ export class AIService {
 			// Don't re-arm a fresh full timeout on the fallback leg — cap it at what's left,
 			// so the worst-case wait is ~1x the setting, not 2x.
 			const remaining = timeoutMs > 0 ? Math.max(1000, timeoutMs - (Date.now() - started)) : timeoutMs;
-			const resp = await withTimeout(
-				requestUrl({ url, method: 'POST', headers, body, throw: false }),
-				remaining,
-				label
+			// requestUrl ignores the signal, so stop waiting for it when the user cancels.
+			const resp = await abortable(
+				withTimeout(requestUrl({ url, method: 'POST', headers, body, throw: false }), remaining, label),
+				signal
 			);
 			return { status: resp.status, text: resp.text };
 		} finally {
@@ -236,25 +269,29 @@ export class AIService {
 		temperature: number,
 		signal?: AbortSignal,
 		reasoning?: ReasoningLevel
-	): Promise<{ content: string; reasoning: string }> {
+	): Promise<{ content: string; reasoning: string; truncated: boolean }> {
 		const env = this.chatEnvelope(maxTokens, reasoning);
-		const resp = await this.request(
-			env.url,
-			env.headers,
-			JSON.stringify({
-				model: this.settings.llmModel,
-				messages: [
-					{ role: 'system', content: system },
-					{ role: 'user', content: user },
-				],
-				max_tokens: env.maxTokens,
-				temperature,
-				...env.params,
-			}),
-			safeTimeoutMs(this.settings.llmTimeout),
-			'Summary',
-			signal
-		);
+		const send = (params: Record<string, unknown>) =>
+			this.request(
+				env.url,
+				env.headers,
+				JSON.stringify({
+					model: this.settings.llmModel,
+					messages: [
+						{ role: 'system', content: system },
+						{ role: 'user', content: user },
+					],
+					max_tokens: env.maxTokens,
+					temperature,
+					...params,
+				}),
+				safeTimeoutMs(this.settings.llmTimeout),
+				'Summary',
+				signal
+			);
+		let resp = await send(env.params);
+		// Strict servers reject the non-standard reasoning params: try once without them.
+		if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) resp = await send({});
 		if (resp.status < 200 || resp.status >= 300) {
 			throw new Error(`LLM request failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`);
 		}
@@ -268,7 +305,7 @@ export class AIService {
 		const msg = isRecord(choice?.message) ? choice.message : {};
 		const content = str(msg.content) || str(choice?.text);
 		const reasoningField = str(msg.reasoning_content) || str(msg.reasoning);
-		return { content, reasoning: reasoningField };
+		return { content, reasoning: reasoningField, truncated: choice?.finish_reason === 'length' };
 	}
 
 	/** One-shot chat that returns only the answer (thinking stripped). For title/tags. */
@@ -298,7 +335,7 @@ export class AIService {
 		onDelta: (answer: string, reasoning: string) => void,
 		signal?: AbortSignal,
 		reasoning?: ReasoningLevel
-	): Promise<{ answer: string; reasoning: string }> {
+	): Promise<Reply> {
 		const env = this.chatEnvelope(maxTokens, reasoning);
 		const headers = { ...env.headers, Accept: 'text/event-stream' };
 		const controller = new AbortController();
@@ -324,34 +361,69 @@ export class AIService {
 
 		let contentRaw = '';
 		let reasoningField = '';
+		let truncated = false;
+		let errorEvent = false; // the last `event:` line said the next data is an error
 		const combined = () => {
 			const split = splitReasoning(contentRaw);
 			const reasoning = [reasoningField.trim(), split.reasoning].filter(Boolean).join('\n').trim();
-			return { answer: split.answer, reasoning };
+			return { answer: split.answer, reasoning, truncated };
+		};
+		const readLine = (raw: string) => {
+			const line = raw.trim();
+			if (line.startsWith('event:')) errorEvent = line.slice(6).trim() === 'error';
+			if (!line.startsWith('data:')) return;
+			const data = line.slice(5).trim();
+			if (data === '[DONE]') return;
+			let json: unknown;
+			try {
+				json = JSON.parse(data);
+			} catch {
+				if (errorEvent) throw new ServerError(`LLM request failed: ${truncate(data, 200)}`);
+				return; // keep-alive or partial JSON
+			}
+			if (errorEvent || (isRecord(json) && (json.error || json.object === 'error'))) {
+				const error = isRecord(json) && isRecord(json.error) ? json.error : json;
+				const message = isRecord(error) ? str(error.message) : '';
+				throw new ServerError(`LLM request failed: ${truncate(message || data, 200)}`);
+			}
+			const choice = firstChoice(json);
+			const delta = isRecord(choice?.delta) ? choice.delta : {};
+			if (typeof delta.content === 'string') contentRaw += delta.content;
+			if (typeof delta.reasoning_content === 'string') reasoningField += delta.reasoning_content;
+			else if (typeof delta.reasoning === 'string') reasoningField += delta.reasoning;
+			if (choice?.finish_reason === 'length') truncated = true;
 		};
 
 		try {
+			const send = (params: Record<string, unknown>) =>
+				window.fetch(env.url, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify({
+						model: this.settings.llmModel,
+						messages: [
+							{ role: 'system', content: system },
+							{ role: 'user', content: user },
+						],
+						max_tokens: env.maxTokens,
+						temperature,
+						stream: true,
+						...params,
+					}),
+					signal: controller.signal,
+				});
 			// window.fetch (not Obsidian's requestUrl) because requestUrl can neither stream
 			// an SSE response nor be aborted mid-flight; both are essential here.
-			const resp = await window.fetch(env.url, {
-				method: 'POST',
-				headers,
-				body: JSON.stringify({
-					model: this.settings.llmModel,
-					messages: [
-						{ role: 'system', content: system },
-						{ role: 'user', content: user },
-					],
-					max_tokens: env.maxTokens,
-					temperature,
-					stream: true,
-					...env.params,
-				}),
-				signal: controller.signal,
-			});
+			let resp = await send(env.params);
+			// Strict servers reject the non-standard reasoning params: try once without them.
+			if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) {
+				arm();
+				resp = await send({});
+			}
 			if (!resp.ok) {
 				const errText = await resp.text().catch(() => '');
-				throw new Error(`LLM request failed (HTTP ${resp.status}): ${truncate(errText, 200)}`);
+				const message = `LLM request failed (HTTP ${resp.status}): ${truncate(errText, 200)}`;
+				throw refusesStreaming(errText) ? new Error(message) : new ServerError(message);
 			}
 			if (!resp.body) throw new Error('Streaming not supported by this response.');
 
@@ -365,29 +437,18 @@ export class AIService {
 				buffer += decoder.decode(value, { stream: true });
 				let nl: number;
 				while ((nl = buffer.indexOf('\n')) !== -1) {
-					const line = buffer.slice(0, nl).replace(/\r$/, '').trim();
+					readLine(buffer.slice(0, nl));
 					buffer = buffer.slice(nl + 1);
-					if (!line.startsWith('data:')) continue;
-					const data = line.slice(5).trim();
-					if (data === '[DONE]') continue;
-					try {
-						const json: unknown = JSON.parse(data);
-						const choice = firstChoice(json);
-						const delta = isRecord(choice?.delta) ? choice.delta : {};
-						if (typeof delta.content === 'string') contentRaw += delta.content;
-						if (typeof delta.reasoning_content === 'string') reasoningField += delta.reasoning_content;
-						else if (typeof delta.reasoning === 'string') reasoningField += delta.reasoning;
-					} catch {
-						/* keep-alive or partial JSON — ignore */
-					}
 				}
 				const c = combined();
 				onDelta(c.answer, c.reasoning);
 			}
+			// The last line need not end in a newline.
+			readLine(buffer + decoder.decode());
 			const c = combined();
 			// A server that ignored `stream:true` sends no SSE `data:` lines, leaving us with
 			// nothing — signal the caller to fall back to a one-shot request.
-			if (!c.answer && !c.reasoning) throw new Error('No streamed content received.');
+			if (!c.answer && !c.reasoning && !c.truncated) throw new Error('No streamed content received.');
 			onDelta(c.answer, c.reasoning);
 			return c;
 		} catch (err) {
@@ -413,7 +474,7 @@ export class AIService {
 			/** When given, stream the summary and call this as tokens arrive. */
 			onDelta?: (answer: string, reasoning: string) => void;
 		} = {}
-	): Promise<{ summary: string; reasoning: string }> {
+	): Promise<{ summary: string; reasoning: string; truncated?: boolean }> {
 		const system = this.settings.summaryPrompt.replace(/\{\{\s*language\s*\}\}/g, this.settings.language || 'English');
 		const parts: string[] = [];
 		parts.push('# Context');
@@ -434,9 +495,10 @@ export class AIService {
 		parts.push(input.transcript.trim() || '(empty)');
 		const user = parts.join('\n');
 
+		let reply: Reply | null = null;
 		if (opts.onDelta) {
 			try {
-				const r = await this.chatStream(
+				reply = await this.chatStream(
 					system,
 					user,
 					this.settings.summaryMaxTokens,
@@ -445,19 +507,28 @@ export class AIService {
 					opts.signal,
 					opts.reasoning
 				);
-				return { summary: stripCodeFences(r.answer), reasoning: r.reasoning };
 			} catch (err) {
-				// A cancel or timeout is terminal; anything else (e.g. a server without CORS
+				// A cancel, timeout or error from the server is terminal; anything else (e.g. a server without CORS
 				// that can't stream over fetch) falls back to a one-shot request.
 				if ((err instanceof Error && err.name === 'AbortError') || opts.signal?.aborted) throw err;
-				if (/timed out/i.test(errorMessage(err))) throw err;
+				if (err instanceof ServerError || /timed out/i.test(errorMessage(err))) throw err;
 				console.warn('Scuttlebutt: streaming failed, falling back to a one-shot request', err);
 			}
 		}
-		const raw = await this.chatRaw(system, user, this.settings.summaryMaxTokens, 0.3, opts.signal, opts.reasoning);
-		const split = splitReasoning(raw.content);
-		const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
-		return { summary: stripCodeFences(split.answer), reasoning };
+		if (!reply) {
+			const raw = await this.chatRaw(system, user, this.settings.summaryMaxTokens, 0.3, opts.signal, opts.reasoning);
+			const split = splitReasoning(raw.content);
+			const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
+			reply = { answer: split.answer, reasoning, truncated: raw.truncated };
+		}
+		const summary = stripCodeFences(reply.answer);
+		if (!summary && (reply.reasoning || reply.truncated)) {
+			throw new Error(
+				'The model spent its whole token budget on thinking and wrote no summary. ' +
+					'Raise the summary length limit or lower the reasoning effort in settings.'
+			);
+		}
+		return { summary, reasoning: reply.reasoning, truncated: reply.truncated };
 	}
 
 	async generateTitle(content: string, signal?: AbortSignal, reasoning?: ReasoningLevel): Promise<string> {

@@ -1,7 +1,7 @@
 import { ItemView, MarkdownRenderer, Notice, WorkspaceLeaf, setIcon } from 'obsidian';
 import { formatDuration, normalizeTag, recordedMs, ReasoningLevel } from './utils';
 import { AUDIO_EXTENSIONS, MeetingSession, ReviewTab, VIEW_TYPE_SCUTTLEBUTT } from './types';
-import { ConfirmModal, FileSuggestModal, SaveChoiceModal } from './modals';
+import { FileSuggestModal } from './modals';
 import type ScuttlebuttPlugin from './main';
 
 export class ScuttlebuttView extends ItemView {
@@ -9,6 +9,7 @@ export class ScuttlebuttView extends ItemView {
 	private timerEl: HTMLElement | null = null;
 	private audioUrl: string | null = null;
 	private audioUrlFor: ArrayBuffer | null = null;
+	private progressEl: HTMLElement | null = null;
 	// Disclosure state, kept across re-renders (both collapsed by default).
 	private runOptionsOpen = false;
 	private reasoningOpen = false;
@@ -84,6 +85,7 @@ export class ScuttlebuttView extends ItemView {
 		this.timerEl = null;
 		this.streamSummaryEl = null;
 		this.streamReasoningEl = null;
+		this.progressEl = null;
 		const root = this.contentEl;
 		root.empty();
 		root.addClass('mh-root');
@@ -265,6 +267,7 @@ export class ScuttlebuttView extends ItemView {
 		diarToggle.createSpan({ text: 'Identify speakers' });
 		diarCb.onchange = () => {
 			s.diarize = diarCb.checked;
+			s.chosenOptions.add('diarize');
 		};
 
 		const streamToggle = checks.createEl('label', { cls: 'mh-diar' });
@@ -275,6 +278,7 @@ export class ScuttlebuttView extends ItemView {
 		streamToggle.createSpan({ text: 'Stream summary' });
 		streamCb.onchange = () => {
 			s.stream = streamCb.checked;
+			s.chosenOptions.add('stream');
 		};
 
 		// Dropdowns grouped together.
@@ -297,6 +301,7 @@ export class ScuttlebuttView extends ItemView {
 		thinkSel.disabled = disabled;
 		thinkSel.onchange = () => {
 			s.reasoningEffort = thinkSel.value as ReasoningLevel;
+			s.chosenOptions.add('reasoningEffort');
 		};
 	}
 
@@ -325,7 +330,7 @@ export class ScuttlebuttView extends ItemView {
 	private renderMeta(root: HTMLElement): void {
 		const s = this.s;
 		const meta = root.createDiv('mh-meta');
-		const busy = s.status === 'summarizing' || s.status === 'transcribing';
+		const busy = s.status === 'summarizing' || s.status === 'transcribing' || this.plugin.isCapturing();
 		const canGenerate = !!(s.summary || s.transcript);
 
 		const titleField = meta.createDiv('mh-field');
@@ -476,7 +481,8 @@ export class ScuttlebuttView extends ItemView {
 		const regen = bar.createEl('button', { cls: 'mh-mini-btn' });
 		setIcon(regen.createSpan(), 'refresh-cw');
 		regen.createSpan({ text: s.summary ? 'Regenerate' : 'Summarize' });
-		regen.disabled = !s.transcript || s.status === 'summarizing' || s.status === 'transcribing';
+		regen.disabled =
+			!s.transcript || s.status === 'summarizing' || s.status === 'transcribing' || this.plugin.isCapturing();
 		regen.onclick = () => this.plugin.regenerateSummary();
 
 		// Preview/edit toggle isn't meaningful mid-stream.
@@ -508,6 +514,8 @@ export class ScuttlebuttView extends ItemView {
 			});
 			area.value = s.summary;
 			area.oninput = () => (s.summary = area.value);
+			// Whatever is typed now would be replaced by the result.
+			area.readOnly = s.status === 'summarizing';
 		}
 
 		this.renderReasoning(body, streaming);
@@ -608,6 +616,7 @@ export class ScuttlebuttView extends ItemView {
 		});
 		area.value = s.transcript;
 		area.oninput = () => (s.transcript = area.value);
+		area.readOnly = s.status === 'transcribing';
 	}
 
 	private renderMemoTab(body: HTMLElement): void {
@@ -629,39 +638,13 @@ export class ScuttlebuttView extends ItemView {
 		setIcon(save.createSpan(), 'save');
 		save.createSpan({ text: s.savedNotePath ? 'Saved ✓  Save again' : 'Save note' });
 		save.disabled = (!s.summary && !s.transcript) || this.plugin.isBusy();
-		save.onclick = () => {
-			const prev = s.savedNotePath;
-			if (prev && this.app.vault.getAbstractFileByPath(prev)) {
-				new SaveChoiceModal(
-					this.app,
-					prev,
-					() => void this.plugin.saveNote('replace'),
-					() => void this.plugin.saveNote('new')
-				).open();
-			} else {
-				void this.plugin.saveNote('new');
-			}
-		};
+		save.onclick = () => this.plugin.requestSaveNote();
 
 		const reset = actions.createEl('button', { cls: 'mh-ghost-btn mh-reset' });
 		setIcon(reset.createSpan(), 'rotate-ccw');
 		reset.createSpan({ text: 'New' });
 		reset.disabled = s.status === 'recording';
-		reset.onclick = () => {
-			if (this.plugin.isBusy()) {
-				new ConfirmModal(
-					this.app,
-					'A transcription or summary is in progress. Cancel it and start a new session?',
-					'Cancel run & start new',
-					() => {
-						this.plugin.cancelActive();
-						this.plugin.resetSession();
-					}
-				).open();
-			} else {
-				this.plugin.resetSession();
-			}
-		};
+		reset.onclick = () => void this.plugin.requestNewSession();
 
 		if (s.savedNotePath) {
 			const open = actions.createEl('button', { cls: 'mh-ghost-btn' });
@@ -675,6 +658,7 @@ export class ScuttlebuttView extends ItemView {
 		const s = this.s;
 		if (!s.progressLabel && !s.error) return;
 		const wrap = root.createDiv('mh-progress');
+		this.progressEl = wrap;
 		if (s.error) {
 			const err = wrap.createDiv('mh-error');
 			setIcon(err.createSpan('mh-error-icon'), 'alert-triangle');
@@ -691,6 +675,16 @@ export class ScuttlebuttView extends ItemView {
 				cancel.onclick = () => this.plugin.cancelActive();
 			}
 		}
+	}
+
+	/**
+	 * Take away a finished progress bar without re-rendering, which would move focus, the
+	 * caret, scroll positions and audio playback.
+	 */
+	clearProgress(): void {
+		if (this.s.error) return;
+		this.progressEl?.remove();
+		this.progressEl = null;
 	}
 
 	// ---- input handlers --------------------------------------------------

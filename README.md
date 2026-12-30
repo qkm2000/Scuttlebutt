@@ -44,7 +44,7 @@ Then enable it in **Settings → Community plugins → Scuttlebutt**, and click 
 
 ## Configure
 
-Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure it blanks out.
+Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure the error is shown and your saved model is kept.
 
 - **Transcription** — your Whisper/vLLM server, e.g. `http://localhost:8000/v1`
 - **Summary** — your LLM/vLLM server, e.g. `http://localhost:8001/v1`
@@ -83,7 +83,9 @@ Scuttlebutt keeps your data on your machine and your own servers. Specifically:
 
 - It **lists file names in your vault** only to power two pickers: "Pick an audio clip" (audio files) and "Add a context note" (markdown files). This listing stays local — nothing is uploaded unless you explicitly pick a file.
 - It sends **audio** to the transcription (Whisper/vLLM) server you configure, and the **transcript plus any context notes you choose** to the summarization server you configure.
-- Nothing else leaves your machine. There is no telemetry, and there are no third-party services beyond the servers you point it at.
+- Once a day it asks **GitHub** whether a newer release exists. No vault or meeting data is sent. Turn it off under **Settings → General → Notify me about updates**.
+- Until a meeting's note is saved, its **recording is also kept on this device** (in Obsidian's local app storage, not in your vault, so it is not synced) so that it can be recovered after a crash or quit.
+- Nothing else leaves your machine. There is no telemetry, and there are no other third-party services beyond the servers you point it at.
 
 Release assets (`main.js`, `manifest.json`, `styles.css`) are built in GitHub Actions with [build provenance attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds), so you can cryptographically verify they were built from this repository:
 

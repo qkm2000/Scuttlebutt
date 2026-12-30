@@ -62,15 +62,46 @@ export function sanitizeFileName(raw: string): string {
 	);
 }
 
-/** Normalize a free-form tag into a valid, readable Obsidian tag (no spaces). */
+/**
+ * Normalize a free-form tag into a valid, readable Obsidian tag (no spaces). Letters of any
+ * script and emoji are kept. Returns '' for a purely numeric tag: Obsidian does not accept
+ * one, and inventing a prefix would tag the note with something the user never wrote.
+ */
 export function normalizeTag(raw: string): string {
-	return raw
+	const tag = raw
 		.replace(/^#+/, '')
 		.trim()
 		.replace(/\s+/g, '-')
-		.replace(/[^A-Za-z0-9_\-/]/g, '')
+		// \u200d joins multi-part emoji (and letters in some scripts).
+		.replace(/[^\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d_\-/]/gu, '')
 		.replace(/-+/g, '-')
 		.replace(/^-+|-+$/g, '');
+	return /^\p{N}+$/u.test(tag) ? '' : tag;
+}
+
+/** `current` followed by up to `max` generated tags it doesn't already have, ignoring case. */
+export function mergeTags(current: string[], generated: string[], max = 5): string[] {
+	const seen = new Set(current.map((t) => t.toLowerCase()));
+	const added: string[] = [];
+	for (const t of generated) {
+		const key = t.toLowerCase();
+		if (added.length >= max || seen.has(key)) continue;
+		seen.add(key);
+		added.push(t);
+	}
+	return [...current, ...added];
+}
+
+/**
+ * Point the summary's generated title heading at `title`. Returns null (leave it alone) when
+ * the first line is no longer the heading we wrote, i.e. the user changed or removed it.
+ */
+export function retitleSummary(summary: string, generated: string, title: string): string | null {
+	const lines = summary.split('\n');
+	const i = lines.findIndex((l) => l.trim() !== '');
+	if (i < 0 || lines[i].trim() !== `# ${generated}`) return null;
+	lines[i] = `# ${title}`;
+	return lines.join('\n');
 }
 
 /**
@@ -268,6 +299,10 @@ export function parseTranscriptResponse(rawText: string): string {
 	try {
 		data = JSON.parse(rawText);
 	} catch {
+		// A login or error page served with HTTP 200 must not become the transcript.
+		if (/^\s*<(!doctype|html|head|body)\b/i.test(rawText)) {
+			throw new Error('The transcription endpoint returned a web page, not a transcript. Check the endpoint URL.');
+		}
 		return rawText.trim();
 	}
 	if (typeof data === 'string') return data.trim();
@@ -278,14 +313,15 @@ export function parseTranscriptResponse(rawText: string): string {
 	if (segments && segments.some(segmentHasSpeaker)) {
 		return formatDiarizedSegments(segments);
 	}
-	if (data.text) return str(data.text).trim();
+	// An empty string is a real answer (silence), not a reason to return the raw JSON.
+	if (typeof data.text === 'string') return data.text.trim();
 	if (segments) {
 		return segments.map((s) => (isRecord(s) ? str(s.text) : '')).join(' ').trim();
 	}
-	if (data.transcript) return str(data.transcript).trim();
+	if (typeof data.transcript === 'string') return data.transcript.trim();
 	const deep = deepTranscript(data);
 	if (deep !== null) return deep.trim();
-	return rawText.trim();
+	throw new Error(`The transcription endpoint returned no text: ${truncate(rawText.trim(), 200)}`);
 }
 
 /** Pull `results.channels[0].alternatives[0].transcript` (Deepgram-style) if present. */
@@ -299,12 +335,19 @@ function deepTranscript(data: JsonRecord): string | null {
 	return str(alt.transcript);
 }
 
-/** Quote a value for YAML frontmatter when it contains characters that need it. */
+const YAML_ESCAPES: Record<string, string> = { '\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+/**
+ * A double-quoted YAML scalar. Always quoted: bare values such as `true`, `null`, `123` or
+ * `- x` would change type or break the frontmatter.
+ */
 export function yamlString(value: string): string {
-	if (/[:#[\]{}",&*!|>%@`\\]/.test(value) || /^\s|\s$/.test(value)) {
-		return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
-	}
-	return value;
+	// Control characters and the Unicode line breaks can't appear raw inside the quotes.
+	// eslint-disable-next-line no-control-regex -- matching them is the point
+	const escaped = value.replace(/[\\"\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => {
+		return YAML_ESCAPES[c] ?? '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0');
+	});
+	return `"${escaped}"`;
 }
 
 /** Build an Obsidian callout block, prefixing every line of `content` with `> `. */

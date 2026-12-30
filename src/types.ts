@@ -168,6 +168,8 @@ export type SessionStatus =
 	| 'saving'
 	| 'error';
 
+export type RunOption = 'diarize' | 'stream' | 'reasoningEffort';
+
 export type ReviewTab = 'summary' | 'transcript' | 'memo';
 
 export interface MeetingSession {
@@ -183,6 +185,7 @@ export interface MeetingSession {
 	diarize: boolean; // per-recording speaker identification (defaults from settings)
 	reasoningEffort: ReasoningLevel; // per-run LLM thinking level (defaults from settings)
 	stream: boolean; // per-run: stream the summary as it generates (defaults from settings)
+	chosenOptions: Set<RunOption>; // run options changed in the sidebar; the rest follow settings
 	reasoning: string; // captured model "thinking" for the summary, shown in review only
 	summary: string;
 	title: string;
@@ -197,6 +200,14 @@ export interface MeetingSession {
 	progressLabel: string;
 	progressPct: number;
 	savedNotePath: string | null;
+	savedFingerprint: string | null; // content as last written to a note; see session-guard.ts
+	audioRecorded: boolean; // audio was recorded here, so no source file exists elsewhere
+	recoveryId: string | null; // crash-recovery copy still held for this audio
+	savedAudioPath: string | null; // vault file already written for this audio
+	// What was last generated, so that hand edits can be told apart from it.
+	generatedSummary: string | null;
+	generatedTranscript: string | null;
+	generatedHeading: string | null; // title heading written into the summary
 }
 
 export function newSession(
@@ -217,6 +228,7 @@ export function newSession(
 		diarize: diarizeDefault,
 		reasoningEffort: reasoningDefault,
 		stream: streamDefault,
+		chosenOptions: new Set(),
 		reasoning: '',
 		summary: '',
 		title: '',
@@ -231,6 +243,13 @@ export function newSession(
 		progressLabel: '',
 		progressPct: 0,
 		savedNotePath: null,
+		savedFingerprint: null,
+		audioRecorded: false,
+		recoveryId: null,
+		savedAudioPath: null,
+		generatedSummary: null,
+		generatedTranscript: null,
+		generatedHeading: null,
 	};
 }
 

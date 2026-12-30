@@ -4,6 +4,59 @@ All notable changes to Scuttlebutt are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Crash recovery: a recording is kept on this device until its note is saved. If
+  Obsidian quits, crashes or reloads first, you are offered it again to restore or
+  delete.
+- A confirmation before an unsaved meeting is discarded by starting a recording,
+  importing a file or pressing "New".
+- A confirmation before a new transcription or summary replaces one you edited.
+- A notice when a summary is cut off at the length limit.
+- The default microphone is used, with a notice, when the selected one is missing.
+  The device settings show a missing device as unavailable.
+
+### Fixed
+
+- The start / stop command now stops a paused recording.
+- A disconnected microphone no longer loses the audio recorded so far. When other
+  audio sources are mixed in, a notice says the mic was lost and recording goes on.
+- A cancelled, failed or empty summary keeps the previous one, and an empty
+  transcription keeps the previous transcript.
+- A transcription or summary that finishes after you have moved on no longer
+  writes into the new session.
+- Importing a file that cannot be read, or starting a recording without mic
+  access, leaves the current meeting in place.
+- A failed endpoint test keeps the saved model and model list, and the test no
+  longer accepts a cached reply.
+- Recordings now carry their length, so the audio player's progress bar works.
+  Imported files are left as they are.
+- A web page or an error reply from the transcription server is reported instead of
+  being used as the transcript.
+- Cancel takes effect at once when the server does not allow streaming requests.
+- An error sent in the middle of a streamed summary, or an answer made of thinking
+  only, is reported as a failure.
+- Servers that reject the reasoning parameters are retried once without them.
+- A blank generated title or tag list keeps the current one, and a title or tags you
+  type while they are being generated are not overwritten.
+- The summary and transcript boxes are read-only while being generated, and
+  generation is refused while recording.
+- The finished progress bar now disappears without moving your cursor, scroll
+  position or audio playback.
+- Saving again reuses the audio file already written, and the command asks Replace or
+  New like the sidebar button does.
+- The note's title heading follows the title, unless you edited the heading.
+- Saving works when a folder exists with different capitalisation, and a failed save
+  is reported even if you have moved on.
+- Tags, participants and dates are always quoted in the note's properties.
+- Tags in any language and with emoji are kept.
+- Sidebar run options you did not change now follow the settings.
+- An API key saved in data.json is no longer ignored in favour of an older one, and
+  you are told if secure storage is unavailable.
+- Disabling the plugin while the microphone prompt is open releases the microphone.
+
 ## [1.2.0] - Safe Harbor (2026-09-09)
 
 ### Added

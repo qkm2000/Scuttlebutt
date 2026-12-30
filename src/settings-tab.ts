@@ -493,7 +493,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		this.toggleRow(
 			el,
 			'Save audio into the vault',
-			'Store the recording and embed a player in the note.',
+			'Store the recording and embed a player in the note. When off, the audio is discarded once the note is saved.',
 			() => s.saveAudio,
 			(v) => {
 				s.saveAudio = v;
@@ -702,9 +702,8 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 					statusEl.setText('✓ ' + result.message);
 					statusEl.addClass('is-ok');
 				} else {
-					// Failed test: blank the dropdown, per spec.
-					settings[opts.modelsKey] = [];
-					settings[opts.modelKey] = '';
+					// Keep the saved model and list: a server that is briefly unreachable
+					// shouldn't undo the user's setup.
 					statusEl.setText('✕ ' + result.message);
 					statusEl.addClass('is-err');
 				}
@@ -863,7 +862,11 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 			d.addOption(dev.deviceId, dev.label || `Input (${dev.deviceId.slice(0, 6)}…)`);
 		}
 		const saved = this.plugin.settings[key];
-		d.setValue(this.audioInputs.some((x) => x.deviceId === saved) ? saved : '');
+		// Showing the default here would hide that a specific device is still selected.
+		if (saved && !this.audioInputs.some((x) => x.deviceId === saved)) {
+			d.addOption(saved, `Input (${saved.slice(0, 6)}…) (unavailable)`);
+		}
+		d.setValue(saved);
 	}
 
 	/** Request mic permission (to unlock device labels), then list audio inputs. */
