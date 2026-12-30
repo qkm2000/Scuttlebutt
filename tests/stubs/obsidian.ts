@@ -113,6 +113,9 @@ export class FakeEl {
 		this.paused = false;
 		return Promise.resolve();
 	}
+	setAttrs(attrs: Record<string, string>): void {
+		Object.assign(this.attrs, attrs);
+	}
 	setAttr(name: string, value: string): void {
 		this.attrs[name] = value;
 	}
@@ -194,6 +197,9 @@ export class Plugin {
 	}
 	registerInterval(): void {}
 	registerEvent(): void {}
+	registerDomEvent(el: FakeEl, type: string, fn: (e: unknown) => void): void {
+		Object.assign(el, { [`on${type}`]: fn });
+	}
 }
 
 export class PluginSettingTab {

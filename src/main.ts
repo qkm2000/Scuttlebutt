@@ -183,6 +183,13 @@ export default class ScuttlebuttPlugin extends Plugin {
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.statusBarEl.addClass('mh-statusbar', 'mh-hidden');
+		this.statusBarEl.setAttrs({ role: 'button', tabindex: '0', 'aria-label': 'Scuttlebutt is recording. Open sidebar' });
+		this.registerDomEvent(this.statusBarEl, 'click', () => void this.activateView());
+		this.registerDomEvent(this.statusBarEl, 'keydown', (e) => {
+			if (e.key !== 'Enter' && e.key !== ' ') return;
+			e.preventDefault();
+			void this.activateView();
+		});
 
 		// Check for a newer release once the workspace is ready (non-blocking, throttled).
 		this.app.workspace.onLayoutReady(() => void this.maybeCheckForUpdate());
@@ -570,13 +577,16 @@ export default class ScuttlebuttPlugin extends Plugin {
 	private replaceSession(next: MeetingSession): void {
 		const old = this.session;
 		this.session = next;
-		// Getting here with unsaved audio means the user agreed to discard it. If the old
-		// session never received the audio, keep the copy so it can still be recovered.
-		if (old.recoveryId && old.audioData && old.recoveryId !== next.recoveryId) {
-			void this.recovery.remove(old.recoveryId);
-		} else {
-			this.saveDraft(old);
-		}
+		if (old.recoveryId !== next.recoveryId) void this.discardCopy(old);
+	}
+
+	/** The user agreed to discard `old`, so its recovery copy goes too. */
+	private async discardCopy(old: MeetingSession): Promise<void> {
+		const id = old.recoveryId;
+		if (!id) return;
+		if (old.audioData || (await this.holdsNoAudio(id))) await this.recovery.remove(id);
+		// The sidebar never had this audio, so nobody has agreed to lose it.
+		else this.saveDraft(old);
 	}
 
 	/** The "New" button. */
@@ -1778,7 +1788,6 @@ export default class ScuttlebuttPlugin extends Plugin {
 			this.statusBarEl.createSpan({ cls: 'mh-sb-dot' });
 			const t = formatDuration(recordedMs(this.session.activeMs, this.session.segmentStartedAt, Date.now()));
 			this.statusBarEl.createSpan({ text: ' ' + t + (this.session.paused ? ' (paused)' : '') });
-			this.statusBarEl.onclick = () => this.activateView();
 		} else {
 			this.statusBarEl.addClass('mh-hidden');
 		}

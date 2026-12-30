@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { click, Deferred, FakeRecorder, media, MemoryStore, openView, record, reviewed, settle, setup, text, type Env } from './harness';
-import { modals, noticeDurations, notices } from './stubs/obsidian';
+import { FakeEl, modals, noticeDurations, notices } from './stubs/obsidian';
 import { MeetingRecorder } from '../src/recorder';
 import { RecoveryJournal } from '../src/recovery';
 import { newSession } from '../src/types';
@@ -391,13 +391,20 @@ test('a connection that closed early is announced and stays on screen', async ()
 	assert.equal(noticeDurations.slice(-notices.length)[i], 0);
 });
 
-test('a recording that ends empty keeps the typed text with its record', async () => {
-	const env = await setup();
+/** A meeting whose recording captured nothing, with a memo typed during it. */
+async function emptyWithMemo(env: Env) {
 	await env.plugin.startRecording();
-	env.plugin.session.memo = 'typed';
+	const s = env.plugin.session;
+	s.memo = 'typed';
 	FakeRecorder.all[0].state = 'inactive';
 	FakeRecorder.all[0].onstop?.();
 	await settle();
+	return s;
+}
+
+test('a recording that ends empty keeps the typed text with its record', async () => {
+	const env = await setup();
+	await emptyWithMemo(env);
 	assert.equal(stored(env.store).text?.memo, 'typed');
 });
 
@@ -412,4 +419,31 @@ test('a mic prompt answered after the old meeting got its audio does not replace
 	prompt.resolve();
 	await starting;
 	assert.equal(env.plugin.session, old);
+});
+
+test('discarding a meeting whose recording came out empty also discards its notes', async () => {
+	const env = await setup();
+	const s = await emptyWithMemo(env);
+	const id = s.recoveryId!;
+	assert.equal(env.store.recordings.has(id), true);
+	const reset = env.plugin.requestNewSession();
+	await settle();
+	click('Discard');
+	await reset;
+	await settle();
+	assert.equal(env.store.recordings.has(id), false);
+});
+
+test('the status bar timer opens the sidebar from the keyboard', async () => {
+	const { plugin } = await setup();
+	let opened = 0;
+	plugin.activateView = async () => void opened++;
+	const el = (plugin as unknown as { statusBarEl: FakeEl }).statusBarEl;
+	assert.equal(el.attrs.tabindex, '0');
+	const press = (key: string) => el.onkeydown?.({ key, preventDefault() {} });
+	press('a');
+	assert.equal(opened, 0);
+	press('Enter');
+	press(' ');
+	assert.equal(opened, 2);
 });
