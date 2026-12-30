@@ -118,15 +118,6 @@
 .mh-record-icon { display: inline-flex; }
 .mh-record-icon svg { width: 16px; height: 16px; }
 
-.mh-record-btn.is-recording {
-	background: #e5484d;
-	color: #fff;
-	box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.5);
-	animation: mh-rec-glow 1.8s ease-out infinite;
-}
-
-.mh-record-btn.is-recording:hover:not(:disabled) { background: #d13b40; }
-
 @keyframes mh-rec-glow {
 	0% { box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.45); }
 	70% { box-shadow: 0 0 0 8px rgba(229, 72, 77, 0); }
@@ -245,11 +236,6 @@
 }
 
 /* per-recording "Identify speakers" toggle */
-.mh-diar-row {
-	display: flex;
-	padding: 1px 2px;
-}
-
 .mh-diar {
 	display: inline-flex;
 	align-items: center;
@@ -559,19 +545,55 @@
 	animation: mh-fade-in 160ms ease;
 }
 
-.mh-tag-x,
-.mh-chip-x {
-	cursor: pointer;
-	color: var(--text-faint);
+/* × buttons, with Obsidian's button styling taken off. The extra specificity beats it. */
+.mh-root button.mh-tag-x,
+.mh-root button.mh-chip-x {
+	appearance: none;
+	flex: 0 0 auto;
+	width: auto;
+	height: auto;
+	min-height: 0;
+	margin: 0;
 	padding: 0 3px;
+	border: none;
 	border-radius: 4px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-faint);
+	font-family: inherit;
+	font-weight: inherit;
 	line-height: 1;
 	font-size: 13px;
+	cursor: pointer;
 	transition: color 100ms ease, background 100ms ease;
 }
 
-.mh-tag-x:hover,
-.mh-chip-x:hover { color: var(--text-error); background: var(--background-modifier-hover); }
+.mh-root button.mh-tag-x:hover,
+.mh-root button.mh-chip-x:hover { color: var(--text-error); background: var(--background-modifier-hover); }
+
+.mh-root button.mh-tag-x:focus-visible,
+.mh-root button.mh-chip-x:focus-visible,
+.mh-root button.mh-tab:focus-visible,
+.mh-settings button.mh-settings-tab:focus-visible,
+.mh-statusbar:focus-visible {
+	box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
+}
+
+/* the tag box has no outline of its own, so its frame shows focus */
+.mh-tags:focus-within {
+	border-color: var(--interactive-accent);
+	box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
+}
+
+/* read by screen readers only */
+.mh-sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
 
 .mh-tag-input {
 	flex: 1;
@@ -965,4 +987,28 @@
 	background: #e5484d;
 	animation: mh-pulse 1.4s ease-in-out infinite;
 	vertical-align: middle;
+}
+
+/* ---- reduced motion ---------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+	.mh-pill-rec .mh-pill-dot,
+	.mh-record-live.is-recording,
+	.mh-bar-fill.is-animated,
+	.mh-tag,
+	.mh-chip,
+	.mh-markdown,
+	.mh-sb-dot {
+		animation: none;
+	}
+
+	/* a still bar needs a height of its own */
+	.mh-eq-bar {
+		animation: none;
+		height: 10px;
+	}
+
+	.mh-bar-fill {
+		transition: none;
+	}
 }
