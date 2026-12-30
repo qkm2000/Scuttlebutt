@@ -605,7 +605,12 @@
 	padding: 2px;
 }
 
-.mh-tag-input:focus { outline: none; }
+/* .mh-tags shows the focus, so take off Obsidian's own ring. The extra specificity beats it. */
+.mh-tags input.mh-tag-input[type='text']:focus {
+	outline: none;
+	border-color: transparent;
+	box-shadow: none;
+}
 
 @keyframes mh-fade-in {
 	from { opacity: 0; transform: translateY(-2px); }
