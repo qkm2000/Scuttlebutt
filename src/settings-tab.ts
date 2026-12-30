@@ -2,6 +2,7 @@ import {
 	App,
 	DropdownComponent,
 	Notice,
+	Platform,
 	PluginSettingTab,
 	Setting,
 	SettingDefinitionItem,
@@ -487,10 +488,9 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		this.toggleRow(
 			el,
 			'Capture system audio',
-			'Alternative to the device above: mix in system audio via a screen-share prompt. ' +
-				'Works on some platforms but not reliably on macOS — if no system audio is captured ' +
-				'you will be told, and recording continues with the microphone. On macOS, prefer the ' +
-				'"System audio device" option above.',
+			Platform.isWin
+				? "Record your computer's sound directly, with no extra software. Used when the device above is off or can't be opened."
+				: 'Works on Windows only. On this computer, use the system audio device above.',
 			() => s.captureSystemAudio,
 			(v) => {
 				s.captureSystemAudio = v;

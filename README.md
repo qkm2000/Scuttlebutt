@@ -88,7 +88,9 @@ CI verifies the tag matches `manifest.json`, runs the checks and builds in a job
 
 ## Notes on system audio
 
-Scuttlebutt runs as an Obsidian plugin (JavaScript in Electron), so it's limited to the browser's `getUserMedia` / `getDisplayMedia` APIs. On macOS those **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), send your Mac's sound to it (a Multi-Output Device lets you keep hearing it), and pick it under **Settings → Capture → System audio device**. Leave **Input device** on your microphone: Scuttlebutt mixes the two, and only the microphone goes through echo cancellation and noise suppression. When system audio can't be captured, Scuttlebutt tells you and continues with the microphone.
+On **Windows**, turn on **Settings → Capture → Capture system audio** to record the computer's sound with no extra software. This has not been tried on every version of Obsidian; if nothing is heard for 45 seconds, Scuttlebutt warns you.
+
+On **macOS**, plugins **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), send your Mac's sound to it (a Multi-Output Device lets you keep hearing it), and pick it under **Settings → Capture → System audio device**. Leave **Input device** on your microphone: Scuttlebutt mixes the two, and only the microphone goes through echo cancellation and noise suppression. When system audio can't be captured, Scuttlebutt tells you and continues with the microphone.
 
 ## Data & privacy
 

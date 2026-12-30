@@ -4,14 +4,26 @@ All notable changes to Scuttlebutt are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
-## [1.3.1] - Unreleased
+## [1.4.0] - Unreleased
 
-Better support for WhisperX servers. Based on work by
+Long meetings, better WhisperX support, and warnings that don't disappear. The speaker
+labels, model list, typed model names, default tags setting, Windows system audio and the
+ideas for the warnings and long meetings come from
 [@spades1404](https://github.com/spades1404) in
 [#6](https://github.com/qkm2000/Scuttlebutt/pull/6).
 
 ### Added
 
+- Meetings that are too long for the summary model are now summarized in parts, which are
+  then combined. This only happens when the server says the text is too long. Context notes
+  are shortened or left out first, and you are told what was cut. If a part fails, the run
+  stops, so a summary never has an unnoticed gap.
+- Warnings stay in the sidebar until you dismiss them or start a new meeting. Several are
+  folded into one line, and repeats are counted.
+- A warning when system audio has been silent since the recording started, so you find out
+  during the call and not after it.
+- On Windows, "Capture system audio" records the computer's sound with no extra software.
+  macOS still needs a loopback device such as BlackHole.
 - A model name can be typed as well as picked, for servers that don't list their models.
   "Test" keeps a name you typed and tells you when the server doesn't list it.
 - "Test" can read the model list of a
@@ -19,10 +31,16 @@ Better support for WhisperX servers. Based on work by
   server's default model when you have not chosen one.
 - A "Default tags" setting: the tags suggested when none in your vault fit.
 
+### Changed
+
+- When a system audio device is picked, "Capture system audio" is only used if that device
+  can't be opened, so the same sound is not recorded twice.
+
 ### Fixed
 
 - Speaker labels from a WhisperX API server are shown. They were dropped, with a notice
   that the server had returned none.
+- You are told when a title or tags could not be generated.
 
 ## [1.3.0] - Lifeline (2026-12-30)
 

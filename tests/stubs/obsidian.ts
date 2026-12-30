@@ -1,7 +1,6 @@
 // Just enough of the Obsidian API to run the plugin under Node.
 
 export const notices: string[] = [];
-export const noticeDurations: (number | undefined)[] = [];
 export const modals: Modal[] = [];
 export const http: { handler: (opts: unknown) => Promise<unknown> } = {
 	handler: async () => {
@@ -143,10 +142,10 @@ export class FakeEl {
 	prepend(): void {}
 }
 
+export const Platform = { isWin: false, isMacOS: true };
 export class Notice {
 	constructor(message: unknown, duration?: number) {
 		notices.push(String(message));
-		noticeDurations.push(duration);
 	}
 }
 

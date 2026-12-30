@@ -20,6 +20,7 @@ import {
 	ScuttlebuttSettings,
 	SessionStatus,
 	VIEW_TYPE_SCUTTLEBUTT,
+	Warning,
 } from './types';
 import { MeetingRecorder } from './recorder';
 import { canSave, hasUnsavedWork } from './session-guard';
@@ -341,6 +342,22 @@ export default class ScuttlebuttPlugin extends Plugin {
 	setProgress(s: MeetingSession, label: string, pct: number): void {
 		s.progressLabel = label;
 		s.progressPct = pct;
+	}
+
+	/** Tell the user now, and keep it in the sidebar, where a repeat is counted instead of added. */
+	warn(s: MeetingSession, step: Warning['step'], text: string): void {
+		if (this.unloaded) return;
+		const known = s.warnings.find((w) => w.text === text);
+		if (known) known.count++;
+		else s.warnings.push({ step, text, count: 1 });
+		if (this.session === s || step === 'record') new Notice(text, 10000);
+		if (this.session === s) this.refreshViews();
+	}
+
+	/** Drop a warning that turned out not to matter. */
+	unwarn(s: MeetingSession, text: string): void {
+		s.warnings = s.warnings.filter((w) => w.text !== text);
+		if (this.session === s) this.refreshViews();
 	}
 
 	clearProgressIfIdle(s: MeetingSession): void {

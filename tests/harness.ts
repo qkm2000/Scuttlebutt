@@ -8,6 +8,7 @@ import { modals, notices, TFile, FakeEl } from './stubs/obsidian';
 
 export class FakeTrack {
 	private ended: (() => void)[] = [];
+	readyState = 'live';
 	addEventListener(_type: 'ended', fn: () => void): void {
 		this.ended.push(fn);
 	}
@@ -71,6 +72,8 @@ export const media = {
 	/** What the last loopback request asked for. */
 	loopbackAudio: null as Record<string, unknown> | null,
 	deny: false,
+	/** How loud system audio is. */
+	level: 0.5,
 	/** Errors for the next getUserMedia calls, in order. */
 	failures: [] as Error[],
 	/** While set, getUserMedia waits on it, like an unanswered permission prompt. */
@@ -97,6 +100,9 @@ g.AudioContext = class {
 	}
 	createMediaStreamSource() {
 		return { connect() {} };
+	}
+	createAnalyser() {
+		return { fftSize: 0, getFloatTimeDomainData: (out: Float32Array) => void out.fill(media.level) };
 	}
 	async close() {}
 };

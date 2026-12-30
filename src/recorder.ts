@@ -1,3 +1,12 @@
+import { Platform } from 'obsidian';
+import { captureComputerSound } from './loopback';
+
+/** How often system audio is checked for sound, and how many checks without any mean silence (45s). */
+const SOUND_CHECK_MS = 250;
+const SILENT_CHECKS = 180;
+/** Quieter than anything audible (-80 dB), but above rounding noise. */
+const SOUND_LEVEL = 0.0001;
+
 /** Why a recording ended without being asked to. */
 export type StopReason = 'mic-lost' | 'sources-lost' | 'error';
 
@@ -6,6 +15,7 @@ export class MeetingRecorder {
 	private stream: MediaStream | null = null;
 	private sources: MediaStream[] = [];
 	private audioContext: AudioContext | null = null;
+	private soundTimer: number | null = null;
 	private chunks: Blob[] = [];
 	private mimeType = 'audio/webm';
 	private starting = false;
@@ -43,6 +53,8 @@ export class MeetingRecorder {
 		onUnexpectedStop?: (blob: Blob, reason: StopReason) => void;
 		/** Called if one source is lost but recording carries on with the others. */
 		onSourceLost?: (lost: string, remaining: string) => void;
+		/** Called with false if system audio stays silent from the start, then true once it is heard. */
+		onSystemSound?: (heard: boolean) => void;
 	}): Promise<{ systemAudio: boolean; micFallback?: boolean }> {
 		// A re-entrant start (double-click, ribbon + command) is a no-op — otherwise the
 		// second call orphans the first mic MediaStream, leaving the mic captured.
@@ -98,22 +110,22 @@ export class MeetingRecorder {
 			}
 		}
 
-		// System audio via a screen-share prompt (works on some platforms, not reliably
-		// on macOS). Kept as an alternative to the loopback-device route above.
-		if (opts.captureSystemAudio) {
+		// The computer's own sound. Only without the device above, or it would be recorded twice.
+		if (opts.captureSystemAudio && !systemAudio) {
 			try {
-				const screen = await navigator.mediaDevices
-					.getDisplayMedia({ video: true, audio: true })
-					.catch(() => null);
-				if (screen) {
+				if (Platform.isWin) {
+					this.sources.push(await captureComputerSound());
+					systemAudio = true;
+				} else {
+					const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
 					if (screen.getAudioTracks().length > 0) {
 						this.sources.push(new MediaStream(screen.getAudioTracks()));
 						systemAudio = true;
 					}
 					screen.getVideoTracks().forEach((t) => t.stop());
 				}
-			} catch {
-				/* ignore — degrade gracefully */
+			} catch (err) {
+				console.warn('Scuttlebutt: could not capture system audio', err);
 			}
 		}
 
@@ -156,6 +168,7 @@ export class MeetingRecorder {
 			if (this.mediaRecorder === recorder && recorder.state !== 'inactive') recorder.stop();
 		};
 		recorder.start(1000);
+		if (systemAudio && opts.onSystemSound) this.watchSound(this.sources.slice(1), recorder, opts.onSystemSound);
 		// `ended` only fires when the device goes away, never for tracks we stop ourselves.
 		const live = new Set(this.sources);
 		const kind = (s: MediaStream) => (s === micStream ? 'microphone' : 'system audio');
@@ -180,6 +193,35 @@ export class MeetingRecorder {
 		} finally {
 			this.starting = false;
 		}
+	}
+
+	/**
+	 * Notice system audio that never carries any sound, as with a device nothing plays to. Stops at
+	 * the first sound: a call may well go quiet later on.
+	 */
+	private watchSound(sources: MediaStream[], recorder: MediaRecorder, report: (heard: boolean) => void): void {
+		const context = this.audioContext;
+		if (!context) return;
+		const analyser = context.createAnalyser();
+		analyser.fftSize = 16384;
+		for (const s of sources) context.createMediaStreamSource(new MediaStream(s.getAudioTracks())).connect(analyser);
+		const samples = new Float32Array(analyser.fftSize);
+		let checks = 0;
+		this.soundTimer = window.setInterval(() => {
+			if (this.mediaRecorder !== recorder || recorder.state !== 'recording') return;
+			analyser.getFloatTimeDomainData(samples);
+			if (samples.some((v) => Math.abs(v) > SOUND_LEVEL)) {
+				this.stopWatchingSound();
+				if (checks >= SILENT_CHECKS) report(true);
+			} else if (++checks === SILENT_CHECKS) {
+				report(false);
+			}
+		}, SOUND_CHECK_MS);
+	}
+
+	private stopWatchingSound(): void {
+		if (this.soundTimer !== null) window.clearInterval(this.soundTimer);
+		this.soundTimer = null;
 	}
 
 	/** Mix several audio streams down to a single MediaStream via the Web Audio graph. */
@@ -230,6 +272,7 @@ export class MeetingRecorder {
 	}
 
 	private cleanup() {
+		this.stopWatchingSound();
 		// Stop every raw source (mic + any system/loopback + display) as well as the
 		// final (possibly mixed) stream, so no device is left in use.
 		for (const s of this.sources) {

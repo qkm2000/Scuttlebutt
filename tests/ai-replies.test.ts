@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { reviewed, settle, setup } from './harness';
-import { http, noticeDurations, notices } from './stubs/obsidian';
+import { http, notices } from './stubs/obsidian';
 import { AIService } from '../src/ai';
 import { DEFAULT_SETTINGS } from '../src/types';
 import { parseTranscriptResponse } from '../src/utils';
@@ -110,9 +110,8 @@ test('the plugin keeps a cut-off summary and says so until dismissed', async () 
 	env.ai.summaries[0].resolve({ summary: 'half', reasoning: '', truncated: true });
 	await run;
 	assert.match(s.summary, /half/);
-	const at = notices.findIndex((n) => /cut off.*length limit.*settings/.test(n));
-	assert.ok(at >= 0);
-	assert.equal(noticeDurations[noticeDurations.length - notices.length + at], 0);
+	assert.ok(notices.some((n) => /cut off.*length limit.*settings/.test(n)));
+	assert.match(s.warnings[0].text, /cut off.*length limit.*settings/);
 });
 
 const rejected = (message: string, status = 400) => () => new Response(message, { status });

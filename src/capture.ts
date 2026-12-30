@@ -1,4 +1,4 @@
-import { Notice } from 'obsidian';
+import { Notice, Platform } from 'obsidian';
 import { errorMessage, formatDuration, recordedMs, todayStamp } from './utils';
 import type { MeetingSession } from './types';
 import type { StopReason } from './recorder';
@@ -6,6 +6,9 @@ import { contentFingerprint, hasText, hasUnsavedWork, sessionText } from './sess
 import { RECOVER_COMMAND } from './recovery-flow';
 import { withWebmDuration } from './webm';
 import type ScuttlebuttPlugin from './main';
+
+const SILENT_SYSTEM_AUDIO =
+	'No sound from system audio so far. If others are speaking, check the system audio settings: they may not be recorded.';
 
 /** Recording: start, stop and pause, turning the result into session audio, and the status bar timer. */
 export class Capture {
@@ -60,7 +63,14 @@ export class Capture {
 					},
 					onSourceLost: (lost, remaining) => {
 						const name = lost === 'microphone' ? 'Microphone' : 'System audio';
-						new Notice(`${name} disconnected. Still recording the ${remaining}.`, 10000);
+						const text = `${name} disconnected. Still recording the ${remaining}.`;
+						if (session) this.plugin.warn(session, 'record', text);
+						else new Notice(text, 10000);
+					},
+					onSystemSound: (heard) => {
+						if (!session) return;
+						if (heard) this.plugin.unwarn(session, SILENT_SYSTEM_AUDIO);
+						else this.plugin.warn(session, 'record', SILENT_SYSTEM_AUDIO);
 					},
 				});
 			} catch (err) {
@@ -89,22 +99,24 @@ export class Capture {
 				new Notice('Recording not started: ' + blocked, 8000);
 				return;
 			}
-			if (result.micFallback) {
-				new Notice('The selected microphone was not found. Recording with the default microphone.', 8000);
-			}
-			if ((this.plugin.settings.systemAudioDeviceId || this.plugin.settings.captureSystemAudio) && !result.systemAudio) {
-				new Notice(
-					'System audio could not be captured — recording microphone only. ' +
-						'On macOS, install a loopback device (e.g. BlackHole) and pick it as the ' +
-						'System audio device in Settings → Capture.',
-					8000
-				);
-			}
 			session = this.plugin.freshSession();
 			session.recoveryId = recoveryId;
 			session.startedAt = startedAt;
 			session.audioMime = this.plugin.recorder.getMimeType();
 			session.segmentStartedAt = Date.now();
+			if (result.micFallback) {
+				this.plugin.warn(session, 'record', 'The selected microphone was not found. Recording with the default microphone.');
+			}
+			if ((this.plugin.settings.systemAudioDeviceId || this.plugin.settings.captureSystemAudio) && !result.systemAudio) {
+				this.plugin.warn(
+					session,
+					'record',
+					'System audio could not be captured. Recording the microphone only. ' +
+						(Platform.isMacOS
+							? 'On macOS, install a loopback device (e.g. BlackHole) and pick it as the System audio device in Settings → Capture.'
+							: 'Check Settings → Capture.')
+				);
+			}
 			this.plugin.setStatus(session, 'recording');
 			this.plugin.replaceSession(session);
 			this.startStatusBarTimer();

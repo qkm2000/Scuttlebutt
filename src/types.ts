@@ -176,6 +176,13 @@ export type RunOption = 'diarize' | 'stream' | 'reasoningEffort';
 
 export type ReviewTab = 'summary' | 'transcript' | 'memo';
 
+/** Something that went less than perfectly. `step` is what it happened in: a new run clears its own. */
+export interface Warning {
+	step: 'record' | 'transcribe' | 'summarize';
+	text: string;
+	count: number;
+}
+
 export interface MeetingSession {
 	status: SessionStatus;
 	audioData: ArrayBuffer | null;
@@ -199,6 +206,7 @@ export interface MeetingSession {
 	segmentStartedAt: number | null; // start of the current active segment; null while paused / not recording
 	elapsedMs: number;
 	error: string | null;
+	warnings: Warning[]; // shown in the sidebar until dismissed
 	activeTab: ReviewTab;
 	previewSummary: boolean;
 	progressLabel: string;
@@ -258,6 +266,7 @@ export function newSession(
 		segmentStartedAt: null,
 		elapsedMs: 0,
 		error: null,
+		warnings: [],
 		activeTab: 'summary',
 		previewSummary: false,
 		progressLabel: '',
