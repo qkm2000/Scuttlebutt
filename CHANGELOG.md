@@ -4,70 +4,122 @@ All notable changes to Scuttlebutt are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.3.0] - Lifeline (2026-12-30)
+
+A big safety and bugfix release. The goal: Scuttlebutt should never lose a meeting,
+and never send or run anything you did not ask for.
 
 ### Added
 
-- Crash recovery: a recording is kept on this device until its note is saved. If
-  Obsidian quits, crashes or reloads first, you are offered it again to restore or
-  delete.
-- A confirmation before an unsaved meeting is discarded by starting a recording,
-  importing a file or pressing "New".
-- A confirmation before a new transcription or summary replaces one you edited.
-- "New", recording and importing wait until a note has finished saving, so a failed
-  save loses nothing.
-- A notice when a summary is cut off at the length limit.
+- Crash recovery: a recording is kept on this device, with your memo, transcript,
+  summary, title, tags and participants, until its note is saved. If Obsidian quits,
+  crashes or reloads first, you are offered it again.
+- A "Recover unsaved recordings" command, so you can get to them at any time.
+- A recording that could not be transcribed can be saved to your vault, as can a memo
+  on its own.
+- A confirmation before an unsaved meeting is discarded, before text you edited is
+  replaced by a new transcription or summary, and before a stored recording is deleted.
+- Notices when a summary was cut off at the length limit or because the connection
+  closed.
 - The default microphone is used, with a notice, when the selected one is missing.
   The device settings show a missing device as unavailable.
+- The sidebar and settings can be used from the keyboard and with a screen reader, and
+  animations follow the system's reduced motion setting.
+
+### Changed
+
+- "New", recording and importing wait until a note has finished saving, so a failed
+  save loses nothing.
+- System audio is recorded unprocessed. It used to go through echo cancellation and
+  noise suppression, which could muffle the other side of a call.
+- Notes and audio files are dated by when the meeting was recorded, not when it was
+  saved.
+- "Replace" keeps the note's creation date and any properties you added.
+- An update is announced once for each version, not at every start.
+
+### Security and privacy
+
+- Generated text is made inert before it is shown or saved, so a summary can't load
+  images from the web, which could leak what was said, or run code through other
+  plugins. In practice a space is added after "!" or "<" where Markdown would act on
+  it, and code blocks in unusual languages become plain text.
+- Turning the plugin off stops a running transcription or summary. Nothing is sent
+  afterwards.
+- An API key you cleared can no longer come back, and one saved in data.json is no
+  longer ignored in favour of an older one. You are told when secure storage is
+  unavailable or a key cannot be read or removed.
+- A recording that could not be deleted is reported as such.
+- The README lists everything that is sent to your summary server, including up to 100
+  of your vault's tag names.
+- Releases are built without write access to the repository, and published by a
+  separate step.
 
 ### Fixed
 
-- The start / stop command now stops a paused recording.
-- A disconnected microphone no longer loses the audio recorded so far. When other
-  audio sources are mixed in, a notice says the mic was lost and recording goes on.
+Recording
+
+- The start / stop command stops a paused recording.
+- Losing the microphone or the system audio no longer loses the recording. You are told
+  which one went, and recording goes on while any source is left.
 - A recorder error is reported as such, and a recording that stops with nothing
   captured says so.
+- A finished recording that cannot be read no longer leaves the sidebar stuck.
 - Text you type while the microphone prompt is open is no longer discarded: the
   recording does not start, and you are told why.
-- A cancelled, failed or empty summary keeps the previous one, and an empty
-  transcription keeps the previous transcript.
-- A transcription or summary that finishes after you have moved on no longer
-  writes into the new session.
-- Importing a file that cannot be read, or starting a recording without mic
-  access, leaves the current meeting in place.
-- A failed endpoint test keeps the saved model and model list, and the test no
-  longer accepts a cached reply.
-- Recordings now carry their length, so the audio player's progress bar works.
-  Imported files are left as they are.
-- A web page or an error reply from the transcription server is reported instead of
-  being used as the transcript.
-- Cancel takes effect at once with servers that block direct (CORS) requests,
-  transcription included.
-- An error sent in the middle of a streamed summary, or an answer made of thinking
-  only, is reported as a failure.
-- Servers that reject the reasoning parameters are retried once without them.
-- A summary that cannot be streamed is requested in one piece, but not after a
-  sign-in, missing model, rate limit or server error.
+- Turning the plugin off while the microphone prompt is open releases the microphone.
+- Recordings carry their length, so the audio player's progress bar works. Imported
+  files are left as they are.
+
+Transcription and summaries
+
+- A cancelled, failed or empty run keeps the previous transcript or summary, and one
+  that finishes after you have moved on no longer writes into the new meeting.
+- Servers that block direct (CORS) requests no longer transcribe each recording twice,
+  and Cancel takes effect at once with them.
+- Transcribing again without speakers is only tried when the server rejected the
+  speaker request, not after a timeout or a wrong key.
+- Web pages, error replies and errors in the middle of a stream are reported instead of
+  being used as text. A reply made of thinking only is shown under "Model thinking".
+- Servers that reject the reasoning parameters are retried once without them, and a
+  summary that cannot be streamed is requested in one piece when that can help.
 - A transcription reply with an empty "text" field is read from its other fields.
-- A reply made of thinking only is shown under "Model thinking".
-- A blank generated title or tag list keeps the current one, and changes you make to
-  the title or tags while they are being generated are kept.
-- The summary and transcript boxes are read-only while being generated, and
-  generation is refused while recording.
-- The finished progress bar now disappears without moving your cursor, scroll
-  position or audio playback.
+- Files with quotes in their name upload correctly.
+- A blank generated title or tag list keeps the current one, a silent clip is no longer
+  titled "EMPTY", and changes you make while they are generated are kept.
+- Section headings and code blocks in a summary are left as the model wrote them.
+- Long summaries no longer slow Obsidian down while they stream.
+
+Saving
+
+- A failed save keeps the meeting open, and its error goes away once a save works.
 - Saving again reuses the audio file already written, and the command asks Replace or
   New like the sidebar button does.
+- A note, audio file or context note that is renamed or moved is still found.
+- Audio files with "#" in their path play in the note.
+- Long titles in Chinese, Japanese and similar scripts no longer make saving fail on
+  some systems.
+- Saving works when a folder exists with different capitalisation.
 - The note's title heading follows the title, unless you edited the heading.
-- Saving works when a folder exists with different capitalisation, and a failed save
-  keeps the meeting open.
-- Tags, participants and dates are always quoted in the note's properties.
-- Tags in any language and with emoji are kept.
-- Sidebar run options you did not change now follow the settings. A recording or
-  run already under way keeps the ones it started with.
-- An API key saved in data.json is no longer ignored in favour of an older one, and
-  you are told if secure storage is unavailable or a key cannot be read from it.
-- Disabling the plugin while the microphone prompt is open releases the microphone.
+- Properties are always quoted, and tags in any language and with emoji are kept.
+
+Sidebar and settings
+
+- Playback goes on, and your cursor, selection and scroll position stay put, when the
+  sidebar updates. A finished step no longer switches tabs while you are typing.
+- A participant or tag you typed without pressing Enter is no longer lost, and Enter
+  accepts Chinese and Japanese input suggestions without adding half a name.
+- A memo typed during a recording that captured nothing stays visible.
+- The summary and transcript boxes are read-only while being generated, and
+  generation is refused while recording.
+- Run options you did not change follow the settings. A recording or run already under
+  way keeps the ones it started with.
+- Settings changed on another synced device are no longer overwritten.
+- Emptying a number box in settings no longer saves 0, which meant "wait forever" for
+  timeouts.
+- A failed endpoint test keeps the saved model and model list, and the test no longer
+  accepts a cached reply.
+- Refusing microphone access no longer wipes the saved device list.
+- A long recording is released from memory after "New".
 
 ## [1.2.0] - Safe Harbor (2026-09-09)
 
