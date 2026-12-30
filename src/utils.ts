@@ -340,6 +340,35 @@ export function parseTranscriptResponse(rawText: string): string {
 	throw new Error(`The transcription endpoint returned no text: ${truncate(rawText.trim(), 200)}`);
 }
 
+/**
+ * Split text into pieces of about `size` characters, at the end of a line if there is one in the
+ * second half of the piece, else of a sentence, else of a word. A piece that starts in the middle
+ * of a speaker's turn repeats who is speaking.
+ */
+export function splitText(text: string, size: number): string[] {
+	const pieces: string[] = [];
+	let rest = text.trim();
+	while (rest.length > size) {
+		const head = rest.slice(0, size);
+		const ends = [
+			head.lastIndexOf('\n'),
+			(/^[\s\S]*(?:[.!?](?=\s)|[。！？])/.exec(head)?.[0].length ?? 0),
+			head.lastIndexOf(' '),
+		];
+		let at = ends.find((end) => end > size / 2) ?? size;
+		// Never cut an emoji or a rare character in two.
+		if (/[\uD800-\uDBFF]/.test(rest[at - 1])) at--;
+		const piece = rest.slice(0, at);
+		const midLine = rest[at] !== '\n';
+		const speaker = midLine ? /^([^\n:]{1,40}: )/.exec(piece.slice(piece.lastIndexOf('\n') + 1))?.[1] : undefined;
+		pieces.push(piece.trim());
+		rest = rest.slice(at).trim();
+		if (speaker && rest && speaker.length < size / 4) rest = speaker + rest;
+	}
+	if (rest) pieces.push(rest);
+	return pieces;
+}
+
 /** Pull `results.channels[0].alternatives[0].transcript` (Deepgram-style) if present. */
 function deepTranscript(data: JsonRecord): string | null {
 	const results = data.results;
