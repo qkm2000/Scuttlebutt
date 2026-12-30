@@ -11,56 +11,55 @@
  * Local-first. Everything runs against endpoints you configure. No cloud, no accounts.
  */
 
-import { Notice, Plugin, TFile, normalizePath, requestUrl } from 'obsidian';
+import { Notice, Plugin, TFile, requestUrl } from 'obsidian';
+import { errorMessage, isNewerVersion, isRecord, str } from './utils';
 import {
-	applyTemplate,
-	calloutBlock,
-	DEFAULT_REASONING_BUDGETS,
-	errorMessage,
-	formatDuration,
-	isNewerVersion,
-	isRecord,
-	recordedMs,
-	sanitizeFileName,
-	str,
-	structureSummary,
-	todayStamp,
-	yamlString,
-} from './utils';
-import {
-	DEFAULT_DATE_FORMAT,
-	DEFAULT_FILENAME_TEMPLATE,
-	DEFAULT_SETTINGS,
 	MeetingSession,
-	mmt,
 	newSession,
+	RunOption,
 	ScuttlebuttSettings,
 	SessionStatus,
 	VIEW_TYPE_SCUTTLEBUTT,
 } from './types';
 import { MeetingRecorder } from './recorder';
-import { AIService } from './ai';
+import { canSave, hasUnsavedWork } from './session-guard';
+import { IndexedDbRecoveryStore, RecoveryJournal, RecoveryStore, StoredRecording } from './recovery';
+import { ConfirmModal } from './modals';
+import type { AIService } from './ai';
+import { Capture } from './capture';
+import { NoteWriter } from './note-writer';
+import { Pipeline } from './pipeline';
+import { RECOVER_COMMAND, RecoveryFlow } from './recovery-flow';
+import { SettingsStore } from './settings-store';
 import { ScuttlebuttView } from './view';
 import { ScuttlebuttSettingTab } from './settings-tab';
 
-// API keys live in Obsidian's secret storage (OS keychain), not data.json.
-const STT_KEY_ID = 'scuttlebutt-stt-api-key';
-const LLM_KEY_ID = 'scuttlebutt-llm-api-key';
+const DRAFT_MS = 5000;
+
+/** Why the current session is about to be replaced. */
+type ReplaceReason = 'record' | 'import' | 'new' | 'restore';
+
+/** The setting each sidebar run option follows until the user changes it there. */
+const OPTION_SETTINGS = {
+	diarize: 'sttDiarize',
+	reasoningEffort: 'reasoningEffort',
+	stream: 'streamSummary',
+} as const;
 
 export default class ScuttlebuttPlugin extends Plugin {
 	declare settings: ScuttlebuttSettings;
 	session: MeetingSession = newSession();
 	recorder = new MeetingRecorder();
 	ai!: AIService;
-	private statusBarEl: HTMLElement | null = null;
-	private statusBarTimer: number | null = null;
-	// In-flight transcription/summary request, so the user can cancel it. Each run owns
-	// its own AbortController; catch handlers classify a user abort via controller.signal.aborted.
-	private activeController: AbortController | null = null;
-	private startingRecording = false;
-	// Cleared if secret storage is unavailable, so we fall back to keeping the keys
-	// in data.json rather than losing them.
-	private secretStorageOk = true;
+	statusBarEl: HTMLElement | null = null;
+	recovery!: RecoveryJournal;
+	unloaded = false;
+	private settingTab: ScuttlebuttSettingTab | null = null;
+	readonly settingsStore = new SettingsStore(this);
+	readonly capture = new Capture(this);
+	readonly pipeline = new Pipeline(this);
+	readonly noteWriter = new NoteWriter(this);
+	readonly recoveryFlow = new RecoveryFlow(this);
 
 	/** True while a transcription, summary, or save is running. */
 	isBusy(): boolean {
@@ -75,6 +74,17 @@ export default class ScuttlebuttPlugin extends Plugin {
 		this.session.diarize = this.settings.sttDiarize;
 		this.session.reasoningEffort = this.settings.reasoningEffort;
 		this.session.stream = this.settings.streamSummary;
+
+		this.recovery = new RecoveryJournal(this.createRecoveryStore(), (_err, failure) => {
+			new Notice(
+				failure === 'write'
+					? 'Could not keep a crash-recovery copy of this recording. Recording is not affected.'
+					: 'Could not delete the stored recording. It may be offered again when Obsidian restarts.',
+				8000
+			);
+		});
+		this.registerInterval(window.setInterval(() => this.recoveryFlow.saveDraft(), DRAFT_MS));
+		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.followRename(oldPath, file.path)));
 
 		this.registerView(VIEW_TYPE_SCUTTLEBUTT, (leaf) => new ScuttlebuttView(leaf, this));
 		this.addRibbonIcon('mic', 'Scuttlebutt', () => this.activateView());
@@ -107,83 +117,77 @@ export default class ScuttlebuttPlugin extends Plugin {
 			id: 'save-note',
 			name: 'Save meeting note',
 			checkCallback: (checking) => {
-				const can = !!(this.session.summary || this.session.transcript) && !this.isBusy();
-				if (can && !checking) void this.saveNote();
+				const can = canSave(this.session) && !this.isBusy();
+				if (can && !checking) this.requestSaveNote();
 				return can;
 			},
 		});
+		this.addCommand({
+			id: 'recover-recordings',
+			name: RECOVER_COMMAND,
+			callback: () => void this.offerRecovery(true),
+		});
 
-		this.addSettingTab(new ScuttlebuttSettingTab(this.app, this));
+		this.settingTab = new ScuttlebuttSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		this.statusBarEl = this.addStatusBarItem();
 		this.statusBarEl.addClass('mh-statusbar', 'mh-hidden');
+		this.statusBarEl.setAttrs({ role: 'button', tabindex: '0', 'aria-label': 'Scuttlebutt is recording. Open sidebar' });
+		this.registerDomEvent(this.statusBarEl, 'click', () => void this.activateView());
+		this.registerDomEvent(this.statusBarEl, 'keydown', (e) => {
+			if (e.key !== 'Enter' && e.key !== ' ') return;
+			e.preventDefault();
+			void this.activateView();
+		});
 
 		// Check for a newer release once the workspace is ready (non-blocking, throttled).
 		this.app.workspace.onLayoutReady(() => void this.maybeCheckForUpdate());
+		this.app.workspace.onLayoutReady(() => void this.offerRecovery());
 	}
 
 	onunload(): void {
+		this.commitPending();
+		this.unloaded = true;
+		this.pipeline.activeController?.abort();
+		// Queued before close(), which lets it finish.
+		this.recoveryFlow.saveDraft();
 		this.recorder.abort();
-		this.stopStatusBarTimer();
+		this.capture.stopStatusBarTimer();
+		// Closes only: whatever is stored stays there to be offered next time.
+		this.recovery?.close();
 	}
 
-	async loadSettings(): Promise<void> {
-		const saved = (await this.loadData()) as Partial<ScuttlebuttSettings> | null;
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
-		// reasoningBudgets is a nested object: clone the defaults and merge any saved
-		// values so editing it never mutates DEFAULT_SETTINGS, and older data (missing
-		// some levels) still gets every level filled in.
-		this.settings.reasoningBudgets = Object.assign(
-			{},
-			DEFAULT_REASONING_BUDGETS,
-			saved?.reasoningBudgets
-		);
-		// API keys live in secret storage. Load them into the in-memory settings (which
-		// AIService reads), migrating any plaintext key left in data.json by older versions.
-		let migrated = false;
-		const loadKey = (id: string, plaintext: string): string => {
-			try {
-				const secret = this.app.secretStorage.getSecret(id);
-				if (secret !== null) return secret;
-				if (plaintext) {
-					this.app.secretStorage.setSecret(id, plaintext);
-					migrated = true;
-				}
-				return plaintext;
-			} catch {
-				this.secretStorageOk = false;
-				return plaintext;
-			}
-		};
-		this.settings.sttApiKey = loadKey(STT_KEY_ID, this.settings.sttApiKey);
-		this.settings.llmApiKey = loadKey(LLM_KEY_ID, this.settings.llmApiKey);
-		this.ai = new AIService(this.settings);
-		// Re-save once after a migration so the plaintext key is scrubbed from data.json.
-		if (migrated && this.secretStorageOk) await this.saveSettings();
+	createRecoveryStore(): RecoveryStore {
+		// All vaults share one origin, and so one set of IndexedDB databases.
+		return new IndexedDbRecoveryStore(`scuttlebutt-recovery-${this.settingsStore.localId()}`);
 	}
 
-	async saveSettings(): Promise<void> {
-		// Persist only. AIService holds `settings` by reference (mutated in place), so it needs
-		// no rebuild; and the sidebar reads session state, not settings, so no re-render is
-		// needed here. Re-rendering per keystroke rebuilt the audio Blob and reset playback.
-		// API keys are blanked before persisting so they never touch data.json (unless secret
-		// storage is unavailable, in which case we keep them to avoid data loss).
-		const data: ScuttlebuttSettings = this.secretStorageOk
-			? { ...this.settings, sttApiKey: '', llmApiKey: '' }
-			: this.settings;
-		await this.saveData(data);
+	loadSettings(): Promise<void> {
+		return this.settingsStore.loadSettings();
+	}
+
+	/** data.json changed under us, typically by sync. Saving the old copy would undo it. */
+	async onExternalSettingsChange(): Promise<void> {
+		try {
+			// A missing file must not reset everything to the defaults.
+			if (this.unloaded || !(await this.loadData())) return;
+			await this.loadSettings();
+		} catch (err) {
+			console.warn('Scuttlebutt: could not reload settings', err);
+			return;
+		}
+		for (const view of this.getViews()) view.updateRunOptions();
+		if (this.settingTab?.containerEl?.isShown()) this.settingTab.update();
+	}
+
+	saveSettings(): Promise<void> {
+		return this.settingsStore.saveSettings();
 	}
 
 	/** Store an API key in secret storage and mirror it into the in-memory settings. */
 	setApiKey(which: 'stt' | 'llm', value: string): void {
-		const id = which === 'stt' ? STT_KEY_ID : LLM_KEY_ID;
-		if (which === 'stt') this.settings.sttApiKey = value;
-		else this.settings.llmApiKey = value;
-		try {
-			this.app.secretStorage.setSecret(id, value);
-		} catch {
-			this.secretStorageOk = false;
-		}
+		this.settingsStore.setApiKey(which, value);
 	}
 
 	/**
@@ -216,13 +220,14 @@ export default class ScuttlebuttPlugin extends Plugin {
 				// network or parse failure — stay quiet
 			}
 		}
-		this.notifyIfUpdate();
+		await this.notifyIfUpdate();
 	}
 
-	/** Show an update notice with a jump-to-update action, if a newer version is known. */
-	private notifyIfUpdate(): void {
+	/** Show an update notice with a jump-to-update action, once for each newer version. */
+	private async notifyIfUpdate(): Promise<void> {
 		const latest = this.settings.latestKnownVersion;
-		if (!latest || !isNewerVersion(latest, this.manifest.version)) return;
+		if (this.unloaded || !latest || latest === this.settings.announcedVersion) return;
+		if (!isNewerVersion(latest, this.manifest.version)) return;
 		const frag = createFragment((f) => {
 			f.appendText(`Scuttlebutt ${latest} is available (you have ${this.manifest.version}). `);
 			const link = f.createEl('a', { text: 'Update', href: '#' });
@@ -232,6 +237,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 			});
 		});
 		new Notice(frag, 15000);
+		this.settings.announcedVersion = latest;
+		await this.saveSettings();
 	}
 
 	/** Open Settings -> Community plugins so the user can update from there. */
@@ -274,164 +281,211 @@ export default class ScuttlebuttPlugin extends Plugin {
 		for (const view of this.getViews()) view.render();
 	}
 
-	/**
-	 * A new empty session that inherits the current session's run options (speakers /
-	 * thinking / streaming). Used when a recording or import begins, so choices made after
-	 * "New" persist into the run instead of being reset to the global defaults.
-	 */
-	private freshSession(): MeetingSession {
+	/** Take in anything typed into a view but not confirmed yet. */
+	commitPending(): void {
+		for (const view of this.getViews()) view.commitPending();
+	}
+
+	/** Switch the review tab, unless that would take someone out of what they are typing. */
+	showTab(s: MeetingSession, tab: MeetingSession['activeTab']): void {
+		if (!this.getViews().some((v) => v.isEditing())) s.activeTab = tab;
+	}
+
+	/** Follow a renamed or moved file, or a folder holding one. */
+	private followRename(oldPath: string, newPath: string): void {
 		const s = this.session;
-		return newSession(s.diarize, s.reasoningEffort, s.stream);
+		let changed = false;
+		const follow = (path: string): string => {
+			if (path !== oldPath && !path.startsWith(oldPath + '/')) return path;
+			changed = true;
+			return newPath + path.slice(oldPath.length);
+		};
+		if (s.savedNotePath) s.savedNotePath = follow(s.savedNotePath);
+		if (s.savedAudioPath) s.savedAudioPath = follow(s.savedAudioPath);
+		if (s.audioSourcePath) s.audioSourcePath = follow(s.audioSourcePath);
+		s.contextFiles = s.contextFiles.map(follow);
+		if (changed) this.refreshViews();
+	}
+
+	/** What a run on `s` started now would use: the choice made in the sidebar, else the setting. */
+	runOption<K extends RunOption>(s: MeetingSession, key: K): MeetingSession[K] {
+		return (s.chosenOptions.has(key) ? s[key] : this.settings[OPTION_SETTINGS[key]]) as MeetingSession[K];
+	}
+
+	/**
+	 * A new empty session for a recording or import. Run options come from the settings,
+	 * except the ones the user changed in the sidebar, which persist until "New".
+	 */
+	freshSession(): MeetingSession {
+		const s = this.session;
+		const next = newSession(
+			this.runOption(s, 'diarize'),
+			this.runOption(s, 'reasoningEffort'),
+			this.runOption(s, 'stream')
+		);
+		next.chosenOptions = new Set(s.chosenOptions);
+		return next;
 	}
 
 	/** Push streaming summary/reasoning into open views in place (no full re-render). */
-	private updateStreamingViews(): void {
+	updateStreamingViews(): void {
 		for (const view of this.getViews()) view.updateStreaming();
 	}
 
-	private setStatus(status: SessionStatus): void {
-		this.session.status = status;
+	// A run works on the session it started with, which may have been replaced by the time it
+	// resumes. These take that session so a late result never lands on the new one.
+	setStatus(s: MeetingSession, status: SessionStatus): void {
+		s.status = status;
 	}
 
-	private setProgress(label: string, pct: number): void {
-		this.session.progressLabel = label;
-		this.session.progressPct = pct;
+	setProgress(s: MeetingSession, label: string, pct: number): void {
+		s.progressLabel = label;
+		s.progressPct = pct;
+	}
+
+	clearProgressIfIdle(s: MeetingSession): void {
+		if (this.session === s && (s.status === 'ready' || s.status === 'recorded')) {
+			this.setProgress(s, '', 0);
+			for (const view of this.getViews()) view.clearProgress();
+		}
+	}
+
+	// ---- replacing the session -------------------------------------------
+
+	/**
+	 * The one gate in front of replacing the session. Resolves true only if nothing would be
+	 * lost, or the user agreed to lose it. Replace straight away, without awaiting in between.
+	 */
+	async mayReplaceSession(reason: ReplaceReason): Promise<boolean> {
+		if (this.unloaded) return false;
+		this.commitPending();
+		const s = this.session;
+		// Only "New" may interrupt a run, and only with the user's say-so.
+		const cancelsRun = reason === 'new' && this.isBusy();
+		if (this.refuseReplace(reason, cancelsRun)) return false;
+		if (!cancelsRun && !hasUnsavedWork(s)) return true;
+
+		const agreed = await new Promise<boolean>((resolve) => {
+			new ConfirmModal(
+				this.app,
+				cancelsRun
+					? 'A transcription or summary is in progress. Cancel it and start a new session? Unsaved work in this meeting will be discarded.'
+					: 'This meeting has not been saved. Discard it?',
+				cancelsRun ? 'Cancel run & start new' : 'Discard',
+				() => resolve(true),
+				() => resolve(false)
+			).open();
+		});
+		// Things can have moved on while the modal was open.
+		return agreed && this.session === s && !this.refuseReplace(reason, cancelsRun);
+	}
+
+	/** Explain why the session can't be replaced right now, if it can't. */
+	refuseReplace(reason: ReplaceReason, allowBusy: boolean): boolean {
+		// startRecording() is the one caller that is itself "starting".
+		const starting = reason !== 'record' && this.capture.startingRecording;
+		if (starting || this.capture.stopping || this.recorder.hasRecording()) {
+			new Notice('Finish the current recording first.');
+			return true;
+		}
+		// A save can't be cancelled and may still fail, so the meeting stays until it is done.
+		if (this.session.status === 'saving') {
+			new Notice('Wait for the note to finish saving.');
+			return true;
+		}
+		if (!allowBusy && this.isBusy()) {
+			new Notice('Wait for the current step to finish, or cancel it first.');
+			return true;
+		}
+		return false;
+	}
+
+	replaceSession(next: MeetingSession): void {
+		const old = this.session;
+		this.session = next;
+		if (old.recoveryId !== next.recoveryId) void this.recoveryFlow.discardCopy(old);
+	}
+
+	/** The "New" button. */
+	async requestNewSession(): Promise<void> {
+		if (!(await this.mayReplaceSession('new'))) return;
+		this.cancelActive();
+		this.resetSession();
+	}
+
+	// ---- reset -----------------------------------------------------------
+
+	private resetSession(): void {
+		this.capture.stopStatusBarTimer();
+		this.replaceSession(newSession(this.settings.sttDiarize, this.settings.reasoningEffort, this.settings.streamSummary));
+		this.refreshViews();
 	}
 
 	// ---- recording -------------------------------------------------------
 
-	async toggleRecording(): Promise<void> {
-		if (this.recorder.isRecording()) {
-			await this.stopRecording();
-		} else {
-			await this.startRecording();
-		}
+	toggleRecording(): Promise<void> {
+		return this.capture.toggleRecording();
 	}
 
-	async startRecording(): Promise<void> {
-		// Synchronous guard: a second call (double-click, ribbon + command) before the first
-		// resolves would start a concurrent recorder and orphan the first mic stream.
-		if (this.recorder.isActive() || this.startingRecording) return;
-		this.startingRecording = true;
-		try {
-		if (this.session.status !== 'idle' && this.session.status !== 'error') {
-			// Fresh recording starts a fresh session unless there is unsaved review content.
-			if (this.session.summary || this.session.transcript) {
-				new Notice('Finish or clear the current meeting first ("New").');
-				await this.activateView();
-				return;
-			}
-		}
-		let result: { systemAudio: boolean };
-		try {
-			result = await this.recorder.start({
-				inputDeviceId: this.settings.inputDeviceId,
-				systemAudioDeviceId: this.settings.systemAudioDeviceId,
-				captureSystemAudio: this.settings.captureSystemAudio,
-			});
-		} catch (err) {
-			new Notice('Microphone access failed: ' + errorMessage(err));
-			return;
-		}
-		if ((this.settings.systemAudioDeviceId || this.settings.captureSystemAudio) && !result.systemAudio) {
-			new Notice(
-				'System audio could not be captured — recording microphone only. ' +
-					'On macOS, install a loopback device (e.g. BlackHole) and pick it as the ' +
-					'System audio device in Settings → Capture.',
-				8000
-			);
-		}
-		this.session = this.freshSession();
-		this.session.activeMs = 0;
-		this.session.segmentStartedAt = Date.now();
-		this.session.paused = false;
-		this.setStatus('recording');
-		this.startStatusBarTimer();
-		await this.activateView();
-		this.refreshViews();
-		} finally {
-			this.startingRecording = false;
-		}
+	startRecording(): Promise<void> {
+		return this.capture.startRecording();
 	}
 
-	async stopRecording(): Promise<void> {
-		if (!this.recorder.isActive()) return;
-		const now = Date.now();
-		if (this.session.segmentStartedAt !== null) {
-			this.session.activeMs += now - this.session.segmentStartedAt;
-			this.session.segmentStartedAt = null;
-		}
-		this.session.paused = false;
-		this.session.elapsedMs = this.session.activeMs;
-		const blob = await this.recorder.stop();
-		this.stopStatusBarTimer();
-		if (blob.size === 0) {
-			new Notice('Recording was empty.');
-			this.setStatus('idle');
-			this.refreshViews();
-			return;
-		}
-		this.session.audioData = await blob.arrayBuffer();
-		this.session.audioMime = this.recorder.getMimeType();
-		this.session.audioName = `recording ${todayStamp(new Date())} ${formatDuration(this.session.elapsedMs)}.webm`;
-		this.session.audioSourcePath = null;
-		this.setStatus('recorded');
-		this.refreshViews();
-		new Notice('Recording saved. Transcribing…');
-		void this.runPipeline();
+	stopRecording(): Promise<void> {
+		return this.capture.stopRecording();
 	}
 
 	togglePause(): void {
-		if (!this.recorder.isActive()) return;
-		const now = Date.now();
-		if (this.session.paused) {
-			this.recorder.resume();
-			this.session.segmentStartedAt = now;
-			this.session.paused = false;
-		} else {
-			this.recorder.pause();
-			if (this.session.segmentStartedAt !== null) {
-				this.session.activeMs += now - this.session.segmentStartedAt;
-				this.session.segmentStartedAt = null;
-			}
-			this.session.paused = true;
-		}
-		this.refreshViews();
+		this.capture.togglePause();
+	}
+
+	/** True while a recording is running, paused or being finalized. */
+	isCapturing(): boolean {
+		return this.recorder.hasRecording() || this.capture.stopping;
 	}
 
 	// ---- import ----------------------------------------------------------
 
 	async importFromVault(file: TFile): Promise<void> {
+		// Read first: an unreadable file must not cost the current meeting.
+		let data: ArrayBuffer;
 		try {
-			const data = await this.app.vault.readBinary(file);
-			this.session = this.freshSession();
-			this.session.audioData = data;
-			this.session.audioMime = this.mimeForExtension(file.extension);
-			this.session.audioName = file.name;
-			this.session.audioSourcePath = file.path;
-			this.setStatus('recorded');
-			this.refreshViews();
-			void this.runPipeline();
+			data = await this.app.vault.readBinary(file);
 		} catch (err) {
 			new Notice('Could not read audio file: ' + errorMessage(err));
+			return;
 		}
+		if (!(await this.mayReplaceSession('import'))) return;
+		const next = this.freshSession();
+		next.audioData = data;
+		next.audioMime = this.mimeForExtension(file.extension);
+		next.audioName = file.name;
+		next.audioSourcePath = file.path;
+		this.setStatus(next, 'recorded');
+		this.replaceSession(next);
+		this.refreshViews();
+		void this.runPipeline();
 	}
 
 	async importFromDisk(file: File): Promise<void> {
+		let data: ArrayBuffer;
 		try {
-			const data = await file.arrayBuffer();
-			this.session = this.freshSession();
-			this.session.audioData = data;
-			this.session.audioMime = file.type || this.mimeForExtension(file.name.split('.').pop() ?? '');
-			this.session.audioName = file.name;
-			this.session.audioSourcePath = null;
-			this.setStatus('recorded');
-			await this.activateView();
-			this.refreshViews();
-			void this.runPipeline();
+			data = await file.arrayBuffer();
 		} catch (err) {
 			new Notice('Could not read audio file: ' + errorMessage(err));
+			return;
 		}
+		if (!(await this.mayReplaceSession('import'))) return;
+		const next = this.freshSession();
+		next.audioData = data;
+		next.audioMime = file.type || this.mimeForExtension(file.name.split('.').pop() ?? '');
+		next.audioName = file.name;
+		next.audioSourcePath = null;
+		this.setStatus(next, 'recorded');
+		this.replaceSession(next);
+		await this.activateView();
+		this.refreshViews();
+		if (this.session === next) void this.runPipeline();
 	}
 
 	private mimeForExtension(ext: string): string {
@@ -450,482 +504,49 @@ export default class ScuttlebuttPlugin extends Plugin {
 		return map[ext.toLowerCase()] ?? 'application/octet-stream';
 	}
 
+	// ---- crash recovery --------------------------------------------------
+
+	offerRecovery(asked = false): Promise<void> {
+		return this.recoveryFlow.offerRecovery(asked);
+	}
+
+	restoreRecording(rec: StoredRecording): Promise<boolean> {
+		return this.recoveryFlow.restoreRecording(rec);
+	}
+
 	// ---- pipeline --------------------------------------------------------
 
-	async runPipeline(): Promise<void> {
-		if (this.isBusy()) {
-			new Notice('A transcription or summary is already running.');
-			return;
-		}
-		const ok = await this.transcribeStep();
-		if (!ok) return;
-
-		// Summarize (+ title + tags), if enabled and configured.
-		if (this.settings.autoSummarize && this.settings.llmEndpoint && this.settings.llmModel) {
-			await this.summarizeInternal();
-		} else {
-			const s = this.session;
-			this.setStatus('recorded');
-			this.setProgress('Transcript ready. Review, then summarize when ready.', 100);
-			s.activeTab = 'transcript';
-			this.refreshViews();
-			window.setTimeout(() => this.clearProgressIfIdle(), 4000);
-		}
+	runPipeline(keepOptions = false): Promise<void> {
+		return this.pipeline.runPipeline(keepOptions);
 	}
 
-	/** Re-run transcription on the current audio, leaving any existing summary in place. */
-	async retranscribe(): Promise<void> {
-		if (!this.session.audioData) {
-			new Notice('No audio to transcribe.');
-			return;
-		}
-		if (this.isBusy()) {
-			new Notice('A transcription or summary is already running.');
-			return;
-		}
-		const ok = await this.transcribeStep();
-		if (!ok) return;
-		this.setStatus(this.session.summary ? 'ready' : 'recorded');
-		this.setProgress('Transcript updated.', 100);
-		this.session.activeTab = 'transcript';
-		this.refreshViews();
-		window.setTimeout(() => this.clearProgressIfIdle(), 4000);
+	retranscribe(): Promise<void> {
+		return this.pipeline.retranscribe();
 	}
 
-	/** Transcribe the current audio into the session. Returns false (and sets error state) on failure. */
-	private async transcribeStep(): Promise<boolean> {
-		const s = this.session;
-		if (!s.audioData) {
-			new Notice('No audio to transcribe.');
-			return false;
-		}
-		s.error = null;
-		this.setStatus('transcribing');
-		this.setProgress('Transcribing audio…', 30);
-		this.refreshViews();
-		const name = s.audioName || 'recording.webm';
-		const wantSpeakers = s.diarize;
-		const controller = new AbortController();
-		this.activeController = controller;
-		let result: { text: string; hasSpeakers: boolean };
-		let fellBack = false;
-		try {
-			try {
-				result = await this.ai.transcribe(s.audioData, name, s.audioMime, wantSpeakers, controller.signal);
-			} catch (diarErr) {
-				// A cancel or a non-diarized failure is terminal; only a diarized attempt
-				// is worth retrying flat.
-				if (controller.signal.aborted || !wantSpeakers) throw diarErr;
-				fellBack = true;
-				new Notice('Speaker identification failed — transcribing without speaker labels.');
-				this.setProgress('Retrying without speaker identification…', 30);
-				this.refreshViews();
-				result = await this.ai.transcribe(s.audioData, name, s.audioMime, false, controller.signal);
-			}
-		} catch (err) {
-			if (controller.signal.aborted) {
-				this.finishCancelled();
-				return false;
-			}
-			s.error = errorMessage(err);
-			this.setStatus('error');
-			this.setProgress('', 0);
-			this.refreshViews();
-			new Notice('Transcription failed: ' + s.error);
-			return false;
-		} finally {
-			if (this.activeController === controller) this.activeController = null;
-		}
-		s.transcript = result.text;
-		// Diarization was requested and the request *succeeded*, but the endpoint gave
-		// back no speaker labels — it silently ignored the request. Say so, so a flat
-		// transcript doesn't look like the feature is broken. (Skip if we already fell
-		// back above, which explained the flat result.)
-		if (wantSpeakers && !fellBack && !result.hasSpeakers) {
-			new Notice('This endpoint returned no speaker labels — saved as a flat transcript. It may not support speaker identification.');
-		}
-		if (!s.transcript.trim()) {
-			s.error = 'Transcription returned no text. The clip may be silent or in an unsupported format.';
-			this.setStatus('error');
-			this.setProgress('', 0);
-			this.refreshViews();
-			return false;
-		}
-		return true;
+	regenerateSummary(): Promise<void> {
+		return this.pipeline.regenerateSummary();
 	}
 
-	async regenerateSummary(): Promise<void> {
-		if (!this.session.transcript.trim()) {
-			new Notice('Nothing to summarize yet.');
-			return;
-		}
-		if (this.isBusy()) {
-			new Notice('A transcription or summary is already running.');
-			return;
-		}
-		await this.summarizeInternal();
+	regenerateTitle(): Promise<void> {
+		return this.pipeline.regenerateTitle();
 	}
 
-	/** Regenerate just the title (or just the tags) from the current summary/transcript. */
-	async regenerateTitle(): Promise<void> {
-		await this.regeneratePiece('title');
+	regenerateTags(): Promise<void> {
+		return this.pipeline.regenerateTags();
 	}
 
-	async regenerateTags(): Promise<void> {
-		await this.regeneratePiece('tags');
-	}
-
-	private async regeneratePiece(piece: 'title' | 'tags'): Promise<void> {
-		const s = this.session;
-		const basis = s.summary || s.transcript;
-		if (!basis.trim()) {
-			new Notice('Summarize or transcribe first.');
-			return;
-		}
-		if (s.status === 'summarizing' || s.status === 'transcribing') return;
-		const controller = new AbortController();
-		this.activeController = controller;
-		this.setStatus('summarizing');
-		this.setProgress(piece === 'title' ? 'Naming…' : 'Tagging…', 80);
-		this.refreshViews();
-		try {
-			if (piece === 'title') {
-				s.title = await this.ai.generateTitle(basis, controller.signal, s.reasoningEffort);
-			} else {
-				s.tags = await this.ai.generateTags(s.title, basis, this.getVaultTags(), controller.signal, s.reasoningEffort);
-			}
-			this.setStatus('ready');
-			this.setProgress(piece === 'title' ? 'Title updated.' : 'Tags updated.', 100);
-			this.refreshViews();
-			window.setTimeout(() => this.clearProgressIfIdle(), 3000);
-		} catch (err) {
-			if (controller.signal.aborted) {
-				this.finishCancelled();
-				return;
-			}
-			this.setStatus(s.summary ? 'ready' : 'recorded');
-			this.setProgress('', 0);
-			this.refreshViews();
-			new Notice(`${piece === 'title' ? 'Title' : 'Tag'} generation failed: ${errorMessage(err)}`);
-		} finally {
-			if (this.activeController === controller) this.activeController = null;
-		}
-	}
-
-	private async summarizeInternal(): Promise<void> {
-		const s = this.session;
-		s.error = null;
-		s.summary = '';
-		s.reasoning = '';
-		this.setStatus('summarizing');
-		this.setProgress('Summarizing…', 60);
-		s.activeTab = 'summary';
-		this.refreshViews();
-
-		const contextDocs = await this.readContextDocs();
-
-		const controller = new AbortController();
-		this.activeController = controller;
-		try {
-			try {
-				const result = await this.ai.summarize(
-					{
-						transcript: s.transcript,
-						memo: s.memo,
-						participants: s.participants.join(', '),
-						contextDocs,
-					},
-					{
-						signal: controller.signal,
-						reasoning: s.reasoningEffort,
-						onDelta: s.stream
-							? (answer, reasoning) => {
-									s.summary = answer;
-									s.reasoning = reasoning;
-									this.updateStreamingViews();
-							  }
-							: undefined,
-					}
-				);
-				s.summary = result.summary;
-				s.reasoning = result.reasoning;
-			} catch (err) {
-				if (controller.signal.aborted) {
-					this.finishCancelled();
-					return;
-				}
-				s.error = errorMessage(err);
-				this.setStatus('error');
-				this.setProgress('', 0);
-				this.refreshViews();
-				new Notice('Summarization failed: ' + s.error);
-				return;
-			}
-
-			// Title + tags are best-effort; failures here don't block the summary
-			// (but a cancel still stops the whole run).
-			this.setProgress('Naming & tagging…', 85);
-			this.refreshViews();
-			const basis = s.summary || s.transcript;
-
-			if (this.settings.generateTitle && !s.title.trim()) {
-				try {
-					s.title = await this.ai.generateTitle(basis, controller.signal, s.reasoningEffort);
-				} catch (err) {
-					if (controller.signal.aborted) {
-						this.finishCancelled();
-						return;
-					}
-					console.warn('Scuttlebutt: title generation failed', err);
-				}
-			}
-			if (this.settings.generateTags && s.tags.length === 0) {
-				try {
-					s.tags = await this.ai.generateTags(s.title, basis, this.getVaultTags(), controller.signal, s.reasoningEffort);
-				} catch (err) {
-					if (controller.signal.aborted) {
-						this.finishCancelled();
-						return;
-					}
-					console.warn('Scuttlebutt: tag generation failed', err);
-				}
-			}
-
-			// Note shape: a single title H1, then the overview, then ## / smaller
-			// sections. Uses the generated title (falls back to "Summary").
-			s.summary = structureSummary(s.summary, s.title.trim() || 'Summary');
-
-			this.setStatus('ready');
-			this.setProgress('Summary ready. Review and save.', 100);
-			this.refreshViews();
-			window.setTimeout(() => this.clearProgressIfIdle(), 4000);
-		} finally {
-			if (this.activeController === controller) this.activeController = null;
-		}
-	}
-
-	private clearProgressIfIdle(): void {
-		if (this.session.status === 'ready' || this.session.status === 'recorded') {
-			this.setProgress('', 0);
-			this.refreshViews();
-		}
-	}
-
-	/** Abort the in-flight transcription/summary request, if any. */
 	cancelActive(): void {
-		if (!this.activeController) return;
-		this.activeController.abort();
-		this.setProgress('Cancelling…', this.session.progressPct);
-		this.refreshViews();
-	}
-
-	/** Reset the UI to a usable state after the user cancels, keeping any existing work. */
-	private finishCancelled(): void {
-		const s = this.session;
-		s.error = null;
-		this.setStatus(s.summary ? 'ready' : s.audioData ? 'recorded' : 'idle');
-		this.setProgress('', 0);
-		this.refreshViews();
-		new Notice('Cancelled.');
-	}
-
-	private async readContextDocs(): Promise<{ path: string; content: string }[]> {
-		const docs: { path: string; content: string }[] = [];
-		for (const path of this.session.contextFiles) {
-			const file = this.app.vault.getAbstractFileByPath(path);
-			if (file instanceof TFile) {
-				try {
-					docs.push({ path, content: await this.app.vault.cachedRead(file) });
-				} catch {
-					new Notice(`Could not read context file: ${path}`);
-				}
-			} else {
-				new Notice(`Context file missing, skipped: ${path}`);
-			}
-		}
-		return docs;
-	}
-
-	private getVaultTags(): string[] {
-		try {
-			// getTags() is an undocumented (but stable) MetadataCache method not in the typings.
-			const cache = this.app.metadataCache as unknown as { getTags?: () => Record<string, number> };
-			const tags = cache.getTags?.();
-			if (!tags) return [];
-			return Object.keys(tags)
-				.map((t) => t.replace(/^#/, ''))
-				.slice(0, 100);
-		} catch {
-			return [];
-		}
+		this.pipeline.cancelActive();
 	}
 
 	// ---- saving ----------------------------------------------------------
 
-	async saveNote(mode: 'new' | 'replace' = 'new'): Promise<void> {
-		const s = this.session;
-		if (!s.summary && !s.transcript) {
-			new Notice('Nothing to save yet.');
-			return;
-		}
-		if (this.isBusy() && s.status !== 'saving') {
-			new Notice('Wait for the current step to finish before saving.');
-			return;
-		}
-		this.setStatus('saving');
-		this.setProgress('Saving note…', 90);
-		this.refreshViews();
-
-		try {
-			let audioLink: string | null = s.audioSourcePath;
-			if (this.settings.saveAudio && s.audioData && !s.audioSourcePath) {
-				audioLink = await this.saveAudioFile();
-			}
-
-			const replacePath = mode === 'replace' ? s.savedNotePath : null;
-			const notePath = await this.writeNote(audioLink, replacePath);
-			s.savedNotePath = notePath;
-			this.setStatus('ready');
-			this.setProgress('Saved ✓', 100);
-			this.refreshViews();
-			new Notice('Meeting note saved: ' + notePath);
-
-			if (this.settings.autoOpenNote) {
-				void this.app.workspace.openLinkText(notePath, '', true);
-			}
-			window.setTimeout(() => this.clearProgressIfIdle(), 4000);
-		} catch (err) {
-			s.error = 'Could not save note: ' + errorMessage(err);
-			this.setStatus('error');
-			this.setProgress('', 0);
-			this.refreshViews();
-			new Notice(s.error);
-		}
+	requestSaveNote(): void {
+		this.noteWriter.requestSaveNote();
 	}
 
-	private async saveAudioFile(): Promise<string> {
-		const s = this.session;
-		await this.ensureFolder(this.settings.audioFolder);
-		const ext = (s.audioName.split('.').pop() || 'webm').toLowerCase();
-		const base = sanitizeFileName(`${todayStamp(new Date())} ${s.title || 'recording'}`);
-		const path = await this.uniquePath(this.settings.audioFolder, base, ext);
-		await this.app.vault.createBinary(path, s.audioData!);
-		return path;
-	}
-
-	private async writeNote(audioLink: string | null, replacePath?: string | null): Promise<string> {
-		const s = this.session;
-		await this.ensureFolder(this.settings.notesFolder);
-
-		const now = new Date();
-		const title = s.title.trim() || 'Meeting';
-		const base = sanitizeFileName(
-			applyTemplate(this.settings.filenameTemplate || DEFAULT_FILENAME_TEMPLATE, {
-				date: todayStamp(now),
-				title,
-			})
-		);
-		const existing = replacePath ? this.app.vault.getAbstractFileByPath(replacePath) : null;
-		const path =
-			existing instanceof TFile ? existing.path : await this.uniquePath(this.settings.notesFolder, base, 'md');
-
-		const fm: string[] = ['---'];
-		fm.push(`date created: ${yamlString(mmt(now).format(this.settings.dateFormat || DEFAULT_DATE_FORMAT))}`);
-		if (s.tags.length > 0) fm.push(`tags: [${s.tags.map(yamlString).join(', ')}]`);
-		if (s.participants.length > 0) {
-			fm.push(`participants: [${s.participants.map(yamlString).join(', ')}]`);
-		}
-		fm.push('---', '');
-
-		const parts: string[] = [fm.join('\n')];
-
-		if (audioLink) parts.push(`![[${audioLink}]]`, '');
-
-		parts.push(s.summary.trim() || '*No summary generated.*');
-
-		if (this.settings.includeMemo && s.memo.trim()) {
-			parts.push('', calloutBlock('quote', 'Memo', s.memo.trim(), true));
-		}
-		if (this.settings.includeTranscript && s.transcript.trim()) {
-			parts.push('', calloutBlock('note', 'Transcript', s.transcript.trim(), true));
-		}
-
-		if (existing instanceof TFile) {
-			await this.app.vault.modify(existing, parts.join('\n') + '\n');
-			return existing.path;
-		}
-		const file = await this.app.vault.create(path, parts.join('\n') + '\n');
-		return file.path;
-	}
-
-	// ---- reset -----------------------------------------------------------
-
-	resetSession(): void {
-		if (this.recorder.isRecording()) this.recorder.abort();
-		this.stopStatusBarTimer();
-		this.session = newSession(this.settings.sttDiarize, this.settings.reasoningEffort, this.settings.streamSummary);
-		this.refreshViews();
-	}
-
-	// ---- filesystem helpers ---------------------------------------------
-
-	private async ensureFolder(folder: string): Promise<void> {
-		const norm = normalizePath(folder);
-		if (!norm || norm === '/' || norm === '.') return;
-		const segments = norm.split('/');
-		let current = '';
-		for (const seg of segments) {
-			current = current ? `${current}/${seg}` : seg;
-			if (!this.app.vault.getAbstractFileByPath(current)) {
-				try {
-					await this.app.vault.createFolder(current);
-				} catch (err) {
-					// Ignore "already exists" races; rethrow anything else.
-					if (!this.app.vault.getAbstractFileByPath(current)) throw err;
-				}
-			}
-		}
-	}
-
-	private async uniquePath(folder: string, base: string, ext: string): Promise<string> {
-		const dir = normalizePath(folder);
-		let candidate = normalizePath(`${dir}/${base}.${ext}`);
-		let i = 2;
-		while (this.app.vault.getAbstractFileByPath(candidate)) {
-			candidate = normalizePath(`${dir}/${base} (${i}).${ext}`);
-			i++;
-		}
-		return candidate;
-	}
-
-	// ---- status bar ------------------------------------------------------
-
-	private startStatusBarTimer(): void {
-		this.updateStatusBar();
-		if (this.statusBarTimer !== null) return;
-		this.statusBarTimer = window.setInterval(() => this.updateStatusBar(), 1000);
-		this.registerInterval(this.statusBarTimer);
-	}
-
-	private stopStatusBarTimer(): void {
-		if (this.statusBarTimer !== null) {
-			window.clearInterval(this.statusBarTimer);
-			this.statusBarTimer = null;
-		}
-		if (this.statusBarEl) this.statusBarEl.addClass('mh-hidden');
-	}
-
-	private updateStatusBar(): void {
-		if (!this.statusBarEl) return;
-		if (this.session.status === 'recording') {
-			this.statusBarEl.removeClass('mh-hidden');
-			this.statusBarEl.empty();
-			this.statusBarEl.createSpan({ cls: 'mh-sb-dot' });
-			const t = formatDuration(recordedMs(this.session.activeMs, this.session.segmentStartedAt, Date.now()));
-			this.statusBarEl.createSpan({ text: ' ' + t + (this.session.paused ? ' (paused)' : '') });
-			this.statusBarEl.onclick = () => this.activateView();
-		} else {
-			this.statusBarEl.addClass('mh-hidden');
-		}
+	saveNote(mode: 'new' | 'replace' = 'new'): Promise<void> {
+		return this.noteWriter.saveNote(mode);
 	}
 }

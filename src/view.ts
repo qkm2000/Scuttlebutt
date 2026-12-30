@@ -1,14 +1,47 @@
-import { ItemView, MarkdownRenderer, Notice, WorkspaceLeaf, setIcon } from 'obsidian';
+import { Component, ItemView, MarkdownRenderer, Notice, WorkspaceLeaf, setIcon } from 'obsidian';
 import { formatDuration, normalizeTag, recordedMs, ReasoningLevel } from './utils';
 import { AUDIO_EXTENSIONS, MeetingSession, ReviewTab, VIEW_TYPE_SCUTTLEBUTT } from './types';
-import { ConfirmModal, FileSuggestModal, SaveChoiceModal } from './modals';
+import { FileSuggestModal } from './modals';
+import { canSave, hasContent } from './session-guard';
 import type ScuttlebuttPlugin from './main';
 
+// Fields that take typed text, whose caret is worth keeping across a render.
+const TEXT_FIELDS = ['title', 'participants', 'tags', 'summary', 'transcript', 'memo'];
+
+const REVIEW_TABS: { id: ReviewTab; label: string }[] = [
+	{ id: 'summary', label: 'Summary' },
+	{ id: 'transcript', label: 'Transcript' },
+	{ id: 'memo', label: 'Memo' },
+];
+
+// Two views can be open at once (popout windows), so element ids carry a view number.
+let viewCount = 0;
+
 export class ScuttlebuttView extends ItemView {
+	private readonly uid = `mh-view-${++viewCount}`;
 	private timer: number | null = null;
 	private timerEl: HTMLElement | null = null;
 	private audioUrl: string | null = null;
 	private audioUrlFor: ArrayBuffer | null = null;
+	// Kept across renders: a new element would stop playback and go back to the start.
+	private audioEl: HTMLAudioElement | null = null;
+	// Focusable elements of the last render by name, to find the same one in the next.
+	private readonly fields = new Map<string, HTMLElement>();
+	private renderedSession: MeetingSession | null = null;
+	private rendering = false;
+	// Where the next render should put focus, when not where it was.
+	private focusNext: string | null = null;
+	private chipCommits: (() => void)[] = [];
+	private saveBtn: HTMLButtonElement | null = null;
+	// Owns the children of the rendered Markdown, so they go when it does.
+	private preview: Component | null = null;
+	// Stays in the DOM between renders, or screen readers would not announce it.
+	private liveEl: HTMLElement | null = null;
+	private announced = '';
+	private progressEl: HTMLElement | null = null;
+	// Kept so a settings change can update the run options without a re-render.
+	private runOptionEls: { diarize: HTMLInputElement; stream: HTMLInputElement; thinking: HTMLSelectElement } | null =
+		null;
 	// Disclosure state, kept across re-renders (both collapsed by default).
 	private runOptionsOpen = false;
 	private reasoningOpen = false;
@@ -38,12 +71,26 @@ export class ScuttlebuttView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		this.commitPending();
 		this.stopTimer();
+		this.rendering = true;
+		this.unloadPreview();
 		this.revokeAudioUrl();
 		this.contentEl.empty();
+		this.liveEl = null;
+		this.renderedSession = null;
+		this.fields.clear();
+		this.rendering = false;
+	}
+
+	private unloadPreview(): void {
+		this.preview?.unload();
+		this.preview = null;
 	}
 
 	private revokeAudioUrl(): void {
+		this.audioEl?.pause();
+		this.audioEl = null;
 		if (this.audioUrl) {
 			URL.revokeObjectURL(this.audioUrl);
 			this.audioUrl = null;
@@ -59,6 +106,26 @@ export class ScuttlebuttView extends ItemView {
 		if (this.timerEl) {
 			this.timerEl.setText(formatDuration(recordedMs(this.s.activeMs, this.s.segmentStartedAt, Date.now())));
 		}
+	}
+
+	/** Add a participant or tag that was typed but not confirmed with Enter. */
+	commitPending(): void {
+		for (const commit of this.chipCommits) commit();
+	}
+
+	/** True while the user is typing in one of this view's fields. */
+	isEditing(): boolean {
+		const active = this.contentEl.ownerDocument.activeElement;
+		return TEXT_FIELDS.some((key) => {
+			const el = this.fields.get(key) as HTMLInputElement | undefined;
+			return !!el && el === active && !el.readOnly;
+		});
+	}
+
+	/** Name a focusable element so that focus can return to it after a render. */
+	private keep<T extends HTMLElement>(key: string, el: T): T {
+		this.fields.set(key, el);
+		return el;
 	}
 
 	private startTimer(): void {
@@ -78,22 +145,39 @@ export class ScuttlebuttView extends ItemView {
 
 	render(): void {
 		this.stopTimer();
-		// Note: the audio object URL is intentionally NOT revoked here — it's cached by
-		// data reference (see renderCapture) so re-renders don't rebuild the Blob or reset
-		// playback. It's revoked when the data changes or the view closes.
+		const s = this.s;
+		const root = this.contentEl;
+		// Nothing typed, selected or scrolled may follow from one meeting into another.
+		const before = this.renderedSession === s ? this.snapshot() : null;
+		this.renderedSession = s;
+
+		// Removing the focused field fires blur, which must not count as leaving it.
+		this.rendering = true;
+		this.unloadPreview();
+		// Audio is cached by its data, and released as soon as the session lets go of it.
+		if (this.audioUrlFor !== s.audioData) this.revokeAudioUrl();
+		const playing = !!this.audioEl && !this.audioEl.paused && !this.audioEl.ended;
 		this.timerEl = null;
 		this.streamSummaryEl = null;
 		this.streamReasoningEl = null;
-		const root = this.contentEl;
-		root.empty();
+		this.progressEl = null;
+		this.runOptionEls = null;
+		this.saveBtn = null;
+		this.chipCommits = [];
+		this.fields.clear();
 		root.addClass('mh-root');
+		if (this.liveEl?.parentElement === root) {
+			for (const child of Array.from(root.children)) if (child !== this.liveEl) child.remove();
+		} else {
+			root.empty();
+			this.liveEl = root.createDiv({ cls: 'mh-sr-only', attr: { role: 'status', 'aria-live': 'polite' } });
+			this.announced = '';
+		}
 
 		this.renderHeader(root);
 		this.renderCapture(root);
 
-		const s = this.s;
-		const hasContent = !!(s.audioData || s.transcript || s.summary);
-		if (hasContent || s.status !== 'idle') {
+		if (hasContent(s) || s.status !== 'idle') {
 			this.renderMeta(root);
 			this.renderContext(root);
 			this.renderReview(root);
@@ -103,8 +187,85 @@ export class ScuttlebuttView extends ItemView {
 		}
 
 		this.renderProgress(root);
+		this.announce();
+		this.restore(before);
+		if (playing && this.audioEl?.paused) void this.audioEl.play().catch(() => {});
+		this.focusNext = null;
+		this.rendering = false;
 
 		if (s.status === 'recording') this.startTimer();
+	}
+
+	/** What a render would lose: focus, caret, scroll positions and unconfirmed chip text. */
+	private snapshot() {
+		const active = this.contentEl.ownerDocument.activeElement;
+		const focus = [...this.fields].find(([, el]) => el === active)?.[0] ?? null;
+		const field = focus && TEXT_FIELDS.includes(focus) ? (active as HTMLTextAreaElement) : null;
+		const scroll = new Map<string, number>();
+		for (const [key, el] of this.fields) scroll.set(key, el.scrollTop);
+		// Live streaming boxes, and those of them the user has scrolled up in.
+		const live = new Set<string>();
+		const detached = new Set<string>();
+		for (const [key, el] of [
+			['summary', this.streamSummaryEl],
+			['reasoning', this.streamReasoningEl],
+		] as const) {
+			if (!el) continue;
+			live.add(key);
+			if (this.stick.get(el) === false || this.fromBottom(el) > ScuttlebuttView.STREAM_STICK_PX) {
+				detached.add(key);
+			}
+		}
+		return {
+			focus,
+			caret: field ? ([field.selectionStart, field.selectionEnd] as const) : null,
+			paneScroll: this.contentEl.scrollTop,
+			scroll,
+			live,
+			detached,
+			chips: ['participants', 'tags'].map(
+				(key) => [key, (this.fields.get(key) as HTMLInputElement | undefined)?.value ?? ''] as const
+			),
+		};
+	}
+
+	private restore(before: ReturnType<ScuttlebuttView['snapshot']> | null): void {
+		for (const [key, value] of before?.chips ?? []) {
+			const input = this.fields.get(key) as HTMLInputElement | undefined;
+			if (input && value) input.value = value;
+		}
+		for (const [key, top] of before?.scroll ?? []) {
+			const el = this.fields.get(key);
+			if (el) el.scrollTop = top;
+		}
+		// A live box follows the end of the text, unless the user had scrolled up in it. One that
+		// has only just turned live stays where it was, as when a title is being regenerated.
+		for (const [key, el] of [
+			['summary', this.streamSummaryEl],
+			['reasoning', this.streamReasoningEl],
+		] as const) {
+			if (!el) continue;
+			if (before?.detached.has(key)) this.stick.set(el, false);
+			else if (before?.live.has(key) || !before?.scroll.has(key)) el.scrollTop = el.scrollHeight;
+		}
+		this.contentEl.scrollTop = before?.paneScroll ?? 0;
+
+		const key = before?.focus ? (this.focusNext ?? before.focus) : null;
+		const target = key ? this.fields.get(key) : undefined;
+		if (!target) return;
+		target.focus({ preventScroll: true });
+		if (key === before?.focus && before?.caret) {
+			const [start, end] = before.caret;
+			(target as HTMLTextAreaElement).setSelectionRange(start, end);
+		}
+	}
+
+	/** Tell screen readers about a new status or error, and only a new one. */
+	private announce(): void {
+		const message = this.s.error ? `Error: ${this.s.error}` : this.statusLabel();
+		if (message === this.announced) return;
+		this.announced = message;
+		this.liveEl?.setText(message);
 	}
 
 	private renderHeader(root: HTMLElement): void {
@@ -177,19 +338,19 @@ export class ScuttlebuttView extends ItemView {
 			if (s.paused) display.createSpan({ cls: 'mh-timer-note', text: 'paused' });
 
 			const actions = live.createDiv('mh-record-actions');
-			const pauseBtn = actions.createEl('button', { cls: 'mh-pause-btn' });
+			const pauseBtn = this.keep('pause', actions.createEl('button', { cls: 'mh-pause-btn' }));
 			setIcon(pauseBtn.createSpan('mh-record-icon'), s.paused ? 'play' : 'pause');
 			pauseBtn.createSpan({ text: s.paused ? 'Resume' : 'Pause' });
 			pauseBtn.disabled = busy;
 			pauseBtn.onclick = () => this.plugin.togglePause();
 
-			const stopBtn = actions.createEl('button', { cls: 'mh-stop-btn' });
+			const stopBtn = this.keep('stop', actions.createEl('button', { cls: 'mh-stop-btn' }));
 			setIcon(stopBtn.createSpan('mh-record-icon'), 'square');
 			stopBtn.createSpan({ text: 'Stop' });
 			stopBtn.disabled = busy;
 			stopBtn.onclick = () => this.plugin.stopRecording();
 		} else {
-			const recordBtn = card.createEl('button', { cls: 'mh-record-btn' });
+			const recordBtn = this.keep('record', card.createEl('button', { cls: 'mh-record-btn' }));
 			setIcon(recordBtn.createSpan('mh-record-icon'), 'mic');
 			recordBtn.createSpan({ text: 'Start recording', cls: 'mh-record-label' });
 			recordBtn.disabled = busy;
@@ -197,13 +358,13 @@ export class ScuttlebuttView extends ItemView {
 		}
 
 		const importRow = card.createDiv('mh-import-row');
-		const vaultBtn = importRow.createEl('button', { cls: 'mh-ghost-btn' });
+		const vaultBtn = this.keep('vault', importRow.createEl('button', { cls: 'mh-ghost-btn' }));
 		setIcon(vaultBtn.createSpan('mh-ghost-icon'), 'folder-open');
 		vaultBtn.createSpan({ text: 'From vault' });
 		vaultBtn.disabled = recording || busy;
 		vaultBtn.onclick = () => this.pickAudioFromVault();
 
-		const diskBtn = importRow.createEl('button', { cls: 'mh-ghost-btn' });
+		const diskBtn = this.keep('upload', importRow.createEl('button', { cls: 'mh-ghost-btn' }));
 		setIcon(diskBtn.createSpan('mh-ghost-icon'), 'upload');
 		diskBtn.createSpan({ text: 'Upload' });
 		diskBtn.disabled = recording || busy;
@@ -216,20 +377,20 @@ export class ScuttlebuttView extends ItemView {
 			setIcon(clip.createSpan('mh-clip-icon'), 'audio-file');
 			clip.createSpan({ text: s.audioName, cls: 'mh-clip-name' });
 			if (s.status === 'recorded' || s.status === 'error') {
-				const proc = clip.createEl('button', { cls: 'mh-clip-action', text: 'Transcribe' });
+				const proc = this.keep('transcribe', clip.createEl('button', { cls: 'mh-clip-action', text: 'Transcribe' }));
 				proc.onclick = () => this.plugin.runPipeline();
 			}
 
 			if (s.audioData) {
-				const player = card.createEl('audio', { cls: 'mh-audio', attr: { controls: 'true' } });
-				// Reuse the object URL unless the underlying audio actually changed, so a
-				// re-render doesn't rebuild a large Blob or reset playback position.
-				if (!this.audioUrl || this.audioUrlFor !== s.audioData) {
-					this.revokeAudioUrl();
+				if (this.audioEl) {
+					card.appendChild(this.audioEl);
+				} else {
+					this.audioEl = card.createEl('audio', { cls: 'mh-audio', attr: { controls: 'true' } });
 					this.audioUrl = URL.createObjectURL(new Blob([s.audioData], { type: s.audioMime }));
 					this.audioUrlFor = s.audioData;
+					this.audioEl.src = this.audioUrl;
 				}
-				player.src = this.audioUrl;
+				this.keep('audio', this.audioEl);
 			}
 		}
 	}
@@ -248,7 +409,7 @@ export class ScuttlebuttView extends ItemView {
 		det.ontoggle = () => {
 			this.runOptionsOpen = det.open;
 		};
-		const summary = det.createEl('summary', { cls: 'mh-runopts-summary' });
+		const summary = this.keep('runopts', det.createEl('summary', { cls: 'mh-runopts-summary' }));
 		setIcon(summary.createSpan('mh-diar-icon'), 'sliders-horizontal');
 		summary.createSpan({ text: 'Run options' });
 
@@ -258,23 +419,23 @@ export class ScuttlebuttView extends ItemView {
 		const checks = bodyEl.createDiv('mh-runopts-group');
 
 		const diarToggle = checks.createEl('label', { cls: 'mh-diar' });
-		const diarCb = diarToggle.createEl('input', { attr: { type: 'checkbox' } });
-		diarCb.checked = s.diarize;
+		const diarCb = this.keep('diarize', diarToggle.createEl('input', { attr: { type: 'checkbox' } }));
 		diarCb.disabled = disabled;
 		setIcon(diarToggle.createSpan('mh-diar-icon'), 'users');
 		diarToggle.createSpan({ text: 'Identify speakers' });
 		diarCb.onchange = () => {
 			s.diarize = diarCb.checked;
+			s.chosenOptions.add('diarize');
 		};
 
 		const streamToggle = checks.createEl('label', { cls: 'mh-diar' });
-		const streamCb = streamToggle.createEl('input', { attr: { type: 'checkbox' } });
-		streamCb.checked = s.stream;
+		const streamCb = this.keep('stream', streamToggle.createEl('input', { attr: { type: 'checkbox' } }));
 		streamCb.disabled = disabled;
 		setIcon(streamToggle.createSpan('mh-diar-icon'), 'zap');
 		streamToggle.createSpan({ text: 'Stream summary' });
 		streamCb.onchange = () => {
 			s.stream = streamCb.checked;
+			s.chosenOptions.add('stream');
 		};
 
 		// Dropdowns grouped together.
@@ -283,7 +444,10 @@ export class ScuttlebuttView extends ItemView {
 		const thinkTag = selects.createDiv('mh-diar');
 		setIcon(thinkTag.createSpan('mh-diar-icon'), 'brain');
 		thinkTag.createSpan({ text: 'Thinking' });
-		const thinkSel = thinkTag.createEl('select', { cls: 'mh-think-select' });
+		const thinkSel = this.keep(
+			'thinking',
+			thinkTag.createEl('select', { cls: 'mh-think-select', attr: { 'aria-label': 'Thinking' } })
+		);
 		const THINK_OPTIONS: [ReasoningLevel, string][] = [
 			['off', 'Off'],
 			['low', 'Low'],
@@ -293,11 +457,32 @@ export class ScuttlebuttView extends ItemView {
 			['max', 'Max'],
 		];
 		for (const [val, label] of THINK_OPTIONS) thinkSel.createEl('option', { value: val, text: label });
-		thinkSel.value = s.reasoningEffort;
 		thinkSel.disabled = disabled;
 		thinkSel.onchange = () => {
 			s.reasoningEffort = thinkSel.value as ReasoningLevel;
+			s.chosenOptions.add('reasoningEffort');
 		};
+
+		this.runOptionEls = { diarize: diarCb, stream: streamCb, thinking: thinkSel };
+		this.updateRunOptions();
+	}
+
+	/**
+	 * Show the options a run would use. While recording or running, that is the ones it started
+	 * with, whatever the settings say now.
+	 */
+	updateRunOptions(): void {
+		const els = this.runOptionEls;
+		if (!els) return;
+		const s = this.s;
+		const fixed =
+			this.plugin.isCapturing() ||
+			s.status === 'recording' ||
+			s.status === 'transcribing' ||
+			s.status === 'summarizing';
+		els.diarize.checked = fixed ? s.diarize : this.plugin.runOption(s, 'diarize');
+		els.stream.checked = fixed ? s.stream : this.plugin.runOption(s, 'stream');
+		els.thinking.value = fixed ? s.reasoningEffort : this.plugin.runOption(s, 'reasoningEffort');
 	}
 
 	private renderEmpty(root: HTMLElement): void {
@@ -309,109 +494,125 @@ export class ScuttlebuttView extends ItemView {
 		});
 	}
 
+	/** A × button. */
+	private removeButton(
+		parent: HTMLElement,
+		cls: string,
+		label: string,
+		key: string,
+		onRemove: (fromKeyboard: boolean) => void
+	): void {
+		const x = this.keep(
+			key,
+			parent.createEl('button', { cls, text: '×', attr: { type: 'button', 'aria-label': label } })
+		);
+		// A click with no mouse button behind it (detail 0) came from the keyboard.
+		x.onclick = (e: MouseEvent) => onRemove(e.detail === 0);
+	}
+
 	/**
-	 * Insert a tag/participant chip just before `before` (the text input). Adding a
-	 * chip this way avoids a full re-render, so the input keeps focus and the user can
-	 * keep typing the next entry instead of the cursor jumping away.
+	 * The chips of one list, with the box that adds to it. Adding a chip does not re-render,
+	 * so the box keeps focus and the next entry can be typed straight away.
 	 */
-	private insertChip(wrap: HTMLElement, before: HTMLElement, text: string, onRemove: () => void): void {
-		const chip = createSpan('mh-tag');
-		wrap.insertBefore(chip, before);
-		chip.createSpan({ text });
-		const remove = chip.createSpan({ cls: 'mh-tag-x', text: '×' });
-		remove.onclick = onRemove;
+	private renderChips(
+		field: HTMLElement,
+		s: MeetingSession,
+		list: 'participants' | 'tags',
+		id: string,
+		noun: string,
+		placeholder: string,
+		prefix: string,
+		clean: (value: string) => string
+	): void {
+		const wrap = field.createDiv('mh-tags');
+		const input = this.keep(
+			list,
+			wrap.createEl('input', { cls: 'mh-tag-input', attr: { type: 'text', id, placeholder } })
+		);
+		const addChip = (value: string) => {
+			const chip = wrap.createSpan('mh-tag');
+			wrap.insertBefore(chip, input);
+			chip.createSpan({ text: prefix + value });
+			this.removeButton(chip, 'mh-tag-x', `Remove ${noun} ${value}`, `${list}:${value}`, (fromKeyboard) => {
+				s[list] = s[list].filter((v) => v !== value);
+				// From the keyboard, carry on in the box rather than losing focus.
+				if (fromKeyboard) this.focusNext = list;
+				this.render();
+			});
+		};
+		for (const value of s[list]) addChip(value);
+
+		const commit = () => {
+			const value = clean(input.value);
+			input.value = '';
+			if (!value || s[list].some((v) => v.toLowerCase() === value.toLowerCase())) return;
+			s[list].push(value);
+			addChip(value);
+		};
+		this.chipCommits.push(commit);
+		input.onkeydown = (e: KeyboardEvent) => {
+			// While composing (Chinese, Japanese...) Enter accepts the candidate, not the chip.
+			if (e.key !== 'Enter' || e.isComposing) return;
+			e.preventDefault();
+			commit();
+		};
+		input.onblur = () => {
+			// Not for a render, nor for switching to another window, where the box keeps focus.
+			if (this.rendering || input.ownerDocument.activeElement === input) return;
+			commit();
+		};
 	}
 
 	private renderMeta(root: HTMLElement): void {
 		const s = this.s;
 		const meta = root.createDiv('mh-meta');
-		const busy = s.status === 'summarizing' || s.status === 'transcribing';
+		const busy = s.status === 'summarizing' || s.status === 'transcribing' || this.plugin.isCapturing();
 		const canGenerate = !!(s.summary || s.transcript);
+		const titleId = `${this.uid}-title`;
+		const partId = `${this.uid}-participants`;
+		const tagsId = `${this.uid}-tags`;
 
 		const titleField = meta.createDiv('mh-field');
 		const titleHead = titleField.createDiv('mh-label-row');
-		titleHead.createEl('label', { text: 'Title', cls: 'mh-label' });
-		const titleRegen = titleHead.createEl('button', {
-			cls: 'mh-icon-btn',
-			attr: { 'aria-label': 'Regenerate title', title: 'Regenerate title' },
-		});
+		titleHead.createEl('label', { text: 'Title', cls: 'mh-label', attr: { for: titleId } });
+		const titleRegen = this.keep(
+			'title-regen',
+			titleHead.createEl('button', {
+				cls: 'mh-icon-btn',
+				attr: { 'aria-label': 'Regenerate title', title: 'Regenerate title' },
+			})
+		);
 		setIcon(titleRegen.createSpan(), 'refresh-cw');
 		titleRegen.disabled = busy || !canGenerate;
 		titleRegen.onclick = () => this.plugin.regenerateTitle();
-		const titleInput = titleField.createEl('input', {
-			cls: 'mh-input',
-			attr: { type: 'text', placeholder: 'Untitled meeting' },
-		});
+		const titleInput = this.keep(
+			'title',
+			titleField.createEl('input', {
+				cls: 'mh-input',
+				attr: { type: 'text', id: titleId, placeholder: 'Untitled meeting' },
+			})
+		);
 		titleInput.value = s.title;
 		titleInput.oninput = () => (s.title = titleInput.value);
 
 		const partField = meta.createDiv('mh-field');
-		partField.createEl('label', { text: 'Participants', cls: 'mh-label' });
-		const partWrap = partField.createDiv('mh-tags');
-		for (const person of s.participants) {
-			const chip = partWrap.createSpan('mh-tag');
-			chip.createSpan({ text: person });
-			const remove = chip.createSpan({ cls: 'mh-tag-x', text: '×' });
-			remove.onclick = () => {
-				s.participants = s.participants.filter((p) => p !== person);
-				this.render();
-			};
-		}
-		const addPart = partWrap.createEl('input', {
-			cls: 'mh-tag-input',
-			attr: { type: 'text', placeholder: '+ name' },
-		});
-		addPart.onkeydown = (e: KeyboardEvent) => {
-			if (e.key !== 'Enter') return;
-			e.preventDefault();
-			const name = addPart.value.trim();
-			if (name && !s.participants.some((p) => p.toLowerCase() === name.toLowerCase())) {
-				s.participants.push(name);
-				this.insertChip(partWrap, addPart, name, () => {
-					s.participants = s.participants.filter((p) => p !== name);
-					this.render();
-				});
-			}
-			addPart.value = '';
-		};
+		partField.createEl('label', { text: 'Participants', cls: 'mh-label', attr: { for: partId } });
+		this.renderChips(partField, s, 'participants', partId, 'participant', '+ name', '', (v) => v.trim());
 
 		const tagsField = meta.createDiv('mh-field');
 		const tagsHead = tagsField.createDiv('mh-label-row');
-		tagsHead.createEl('label', { text: 'Tags', cls: 'mh-label' });
-		const tagsRegen = tagsHead.createEl('button', {
-			cls: 'mh-icon-btn',
-			attr: { 'aria-label': 'Regenerate tags', title: 'Regenerate tags' },
-		});
+		tagsHead.createEl('label', { text: 'Tags', cls: 'mh-label', attr: { for: tagsId } });
+		const tagsRegen = this.keep(
+			'tags-regen',
+			tagsHead.createEl('button', {
+				cls: 'mh-icon-btn',
+				attr: { 'aria-label': 'Regenerate tags', title: 'Regenerate tags' },
+			})
+		);
 		setIcon(tagsRegen.createSpan(), 'refresh-cw');
 		tagsRegen.disabled = busy || !canGenerate;
 		tagsRegen.onclick = () => this.plugin.regenerateTags();
-		const tagsWrap = tagsField.createDiv('mh-tags');
-		for (const tag of s.tags) {
-			const chip = tagsWrap.createSpan('mh-tag');
-			chip.createSpan({ text: '#' + tag });
-			const remove = chip.createSpan({ cls: 'mh-tag-x', text: '×' });
-			remove.onclick = () => {
-				s.tags = s.tags.filter((t) => t !== tag);
-				this.render();
-			};
-		}
-		const addTag = tagsWrap.createEl('input', {
-			cls: 'mh-tag-input',
-			attr: { type: 'text', placeholder: '+ tag' },
-		});
-		addTag.onkeydown = (e: KeyboardEvent) => {
-			if (e.key !== 'Enter') return;
-			e.preventDefault();
-			const t = normalizeTag(addTag.value);
-			if (t && !s.tags.some((x) => x.toLowerCase() === t.toLowerCase())) {
-				s.tags.push(t);
-				this.insertChip(tagsWrap, addTag, '#' + t, () => {
-					s.tags = s.tags.filter((x) => x !== t);
-					this.render();
-				});
-			}
-			addTag.value = '';
-		};
+		this.renderChips(tagsField, s, 'tags', tagsId, 'tag', '+ tag', '#', normalizeTag);
 	}
 
 	private renderContext(root: HTMLElement): void {
@@ -419,7 +620,7 @@ export class ScuttlebuttView extends ItemView {
 		const section = root.createDiv('mh-context');
 		const head = section.createDiv('mh-section-head');
 		head.createSpan({ text: 'Context files', cls: 'mh-section-title' });
-		const add = head.createEl('button', { cls: 'mh-mini-btn' });
+		const add = this.keep('context-add', head.createEl('button', { cls: 'mh-mini-btn' }));
 		setIcon(add.createSpan(), 'plus');
 		add.createSpan({ text: 'Add' });
 		add.onclick = () => this.pickContextFile();
@@ -432,11 +633,11 @@ export class ScuttlebuttView extends ItemView {
 				const chip = list.createDiv('mh-chip');
 				setIcon(chip.createSpan('mh-chip-icon'), 'file-text');
 				chip.createSpan({ text: path.split('/').pop() ?? path, cls: 'mh-chip-name', attr: { title: path } });
-				const x = chip.createSpan({ cls: 'mh-chip-x', text: '×' });
-				x.onclick = () => {
+				this.removeButton(chip, 'mh-chip-x', `Remove context file ${path}`, `context:${path}`, (fromKeyboard) => {
 					s.contextFiles = s.contextFiles.filter((p) => p !== path);
+					if (fromKeyboard) this.focusNext = 'context-add';
 					this.render();
-				};
+				});
 			}
 		}
 	}
@@ -445,24 +646,43 @@ export class ScuttlebuttView extends ItemView {
 		const s = this.s;
 		const section = root.createDiv('mh-review');
 
-		const tabs = section.createDiv('mh-tabs');
-		const tabDef: { id: ReviewTab; label: string }[] = [
-			{ id: 'summary', label: 'Summary' },
-			{ id: 'transcript', label: 'Transcript' },
-			{ id: 'memo', label: 'Memo' },
-		];
-		for (const t of tabDef) {
-			const btn = tabs.createEl('button', {
-				cls: ['mh-tab', s.activeTab === t.id ? 'is-active' : ''],
-				text: t.label,
-			});
-			btn.onclick = () => {
-				s.activeTab = t.id;
-				this.render();
+		const panelId = `${this.uid}-panel`;
+		const tabs = section.createDiv({ cls: 'mh-tabs', attr: { role: 'tablist', 'aria-label': 'Review' } });
+		const show = (id: ReviewTab) => {
+			s.activeTab = id;
+			this.render();
+		};
+		REVIEW_TABS.forEach((t, i) => {
+			const active = s.activeTab === t.id;
+			const btn = this.keep(
+				`tab:${t.id}`,
+				tabs.createEl('button', {
+					cls: ['mh-tab', active ? 'is-active' : ''],
+					text: t.label,
+					attr: {
+						type: 'button',
+						role: 'tab',
+						id: `${this.uid}-tab-${t.id}`,
+						'aria-selected': String(active),
+						'aria-controls': panelId,
+						tabindex: active ? '0' : '-1',
+					},
+				})
+			);
+			btn.onclick = () => show(t.id);
+			btn.onkeydown = (e: KeyboardEvent) => {
+				const next = arrowTarget(e.key, i, REVIEW_TABS.length);
+				if (next === null) return;
+				e.preventDefault();
+				this.focusNext = `tab:${REVIEW_TABS[next].id}`;
+				show(REVIEW_TABS[next].id);
 			};
-		}
+		});
 
-		const body = section.createDiv('mh-review-body');
+		const body = section.createDiv({
+			cls: 'mh-review-body',
+			attr: { role: 'tabpanel', id: panelId, 'aria-labelledby': `${this.uid}-tab-${s.activeTab}` },
+		});
 		if (s.activeTab === 'summary') this.renderSummaryTab(body);
 		else if (s.activeTab === 'transcript') this.renderTranscriptTab(body);
 		else this.renderMemoTab(body);
@@ -473,15 +693,16 @@ export class ScuttlebuttView extends ItemView {
 		const streaming = s.status === 'summarizing' && s.stream;
 
 		const bar = body.createDiv('mh-tab-bar');
-		const regen = bar.createEl('button', { cls: 'mh-mini-btn' });
+		const regen = this.keep('summarize', bar.createEl('button', { cls: 'mh-mini-btn' }));
 		setIcon(regen.createSpan(), 'refresh-cw');
 		regen.createSpan({ text: s.summary ? 'Regenerate' : 'Summarize' });
-		regen.disabled = !s.transcript || s.status === 'summarizing' || s.status === 'transcribing';
+		regen.disabled =
+			!s.transcript || s.status === 'summarizing' || s.status === 'transcribing' || this.plugin.isCapturing();
 		regen.onclick = () => this.plugin.regenerateSummary();
 
 		// Preview/edit toggle isn't meaningful mid-stream.
 		if (s.summary && !streaming) {
-			const toggle = bar.createEl('button', { cls: 'mh-mini-btn' });
+			const toggle = this.keep('preview', bar.createEl('button', { cls: 'mh-mini-btn' }));
 			setIcon(toggle.createSpan(), s.previewSummary ? 'pencil' : 'eye');
 			toggle.createSpan({ text: s.previewSummary ? 'Edit' : 'Preview' });
 			toggle.onclick = () => {
@@ -491,23 +712,37 @@ export class ScuttlebuttView extends ItemView {
 		}
 
 		if (streaming) {
-			const area = body.createEl('textarea', {
-				cls: 'mh-textarea',
-				attr: { placeholder: 'Summarizing…', readonly: 'true' },
-			});
+			const area = this.keep(
+				'summary',
+				body.createEl('textarea', {
+					cls: 'mh-textarea',
+					attr: { placeholder: 'Summarizing…', 'aria-label': 'Summary' },
+				})
+			);
+			area.readOnly = true;
 			area.value = s.summary;
 			this.streamSummaryEl = area;
 			this.bindStreamScroll(area);
 		} else if (s.previewSummary && s.summary) {
 			const preview = body.createDiv('mh-markdown');
-			void MarkdownRenderer.render(this.app, s.summary, preview, '', this);
+			this.preview = new Component();
+			this.preview.load();
+			void MarkdownRenderer.render(this.app, s.summary, preview, '', this.preview);
 		} else {
-			const area = body.createEl('textarea', {
-				cls: 'mh-textarea',
-				attr: { placeholder: 'The summary will appear here after transcription.' },
-			});
+			const area = this.keep(
+				'summary',
+				body.createEl('textarea', {
+					cls: 'mh-textarea',
+					attr: { placeholder: 'The summary will appear here after transcription.', 'aria-label': 'Summary' },
+				})
+			);
 			area.value = s.summary;
-			area.oninput = () => (s.summary = area.value);
+			area.oninput = () => {
+				s.summary = area.value;
+				this.updateSaveButton();
+			};
+			// Whatever is typed now would be replaced by the result.
+			area.readOnly = s.status === 'summarizing';
 		}
 
 		this.renderReasoning(body, streaming);
@@ -520,15 +755,17 @@ export class ScuttlebuttView extends ItemView {
 		if (!show) return;
 		const det = body.createEl('details', { cls: 'mh-reasoning' });
 		det.open = this.reasoningOpen;
-		det.ontoggle = () => {
-			this.reasoningOpen = det.open;
-		};
-		const summary = det.createEl('summary', { cls: 'mh-reasoning-summary' });
+		const summary = this.keep('reasoning-summary', det.createEl('summary', { cls: 'mh-reasoning-summary' }));
 		setIcon(summary.createSpan('mh-diar-icon'), 'brain');
 		summary.createSpan({ text: 'Model thinking' });
-		const content = det.createEl('pre', { cls: 'mh-reasoning-body' });
+		const content = this.keep('reasoning', det.createEl('pre', { cls: 'mh-reasoning-body' }));
+		det.ontoggle = () => {
+			this.reasoningOpen = det.open;
+			// A closed box cannot be scrolled, so catch up when it opens mid-stream.
+			if (det.open && streaming && this.stick.get(content) !== false) content.scrollTop = content.scrollHeight;
+		};
 		content.setText(s.reasoning || (streaming ? 'Thinking…' : ''));
-		this.streamReasoningEl = content;
+		if (streaming) this.streamReasoningEl = content;
 		this.bindStreamScroll(content);
 	}
 
@@ -566,16 +803,20 @@ export class ScuttlebuttView extends ItemView {
 	 * textarea's `.value` can itself jump to the bottom).
 	 */
 	private writeStreaming(el: HTMLTextAreaElement | HTMLElement, text: string): void {
-		const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+		const dist = this.fromBottom(el);
 		let stuck = this.stick.get(el) !== false;
 		if (stuck && dist > ScuttlebuttView.STREAM_STICK_PX) {
 			stuck = false; // user has scrolled up — stop following
 			this.stick.set(el, false);
 		}
 		const prev = el.scrollTop;
-		if (el instanceof HTMLTextAreaElement) el.value = text;
+		if (el.tagName === 'TEXTAREA') (el as HTMLTextAreaElement).value = text;
 		else el.setText(text);
 		el.scrollTop = stuck ? el.scrollHeight : prev;
+	}
+
+	private fromBottom(el: HTMLElement): number {
+		return el.scrollHeight - el.scrollTop - el.clientHeight;
 	}
 
 	/**
@@ -588,93 +829,87 @@ export class ScuttlebuttView extends ItemView {
 			if (e.deltaY < 0) this.stick.set(el, false);
 		}, { passive: true });
 		el.addEventListener('scroll', () => {
-			if (el.scrollHeight - el.scrollTop - el.clientHeight < 4) this.stick.set(el, true);
+			if (this.fromBottom(el) < 4) this.stick.set(el, true);
 		});
 	}
 
 	private renderTranscriptTab(body: HTMLElement): void {
 		const s = this.s;
 		const bar = body.createDiv('mh-tab-bar');
-		const retry = bar.createEl('button', { cls: 'mh-mini-btn' });
+		const retry = this.keep('retranscribe', bar.createEl('button', { cls: 'mh-mini-btn' }));
 		setIcon(retry.createSpan(), 'refresh-cw');
 		retry.createSpan({ text: 'Re-transcribe' });
 		retry.disabled = !s.audioData || s.status === 'transcribing' || s.status === 'summarizing';
 		retry.setAttr('title', s.audioData ? 'Transcribe the audio again' : 'No audio available to re-transcribe');
 		retry.onclick = () => this.plugin.retranscribe();
 
-		const area = body.createEl('textarea', {
-			cls: 'mh-textarea',
-			attr: { placeholder: 'Transcript will appear here.' },
-		});
+		const area = this.keep(
+			'transcript',
+			body.createEl('textarea', {
+				cls: 'mh-textarea',
+				attr: { placeholder: 'Transcript will appear here.', 'aria-label': 'Transcript' },
+			})
+		);
 		area.value = s.transcript;
-		area.oninput = () => (s.transcript = area.value);
+		area.oninput = () => {
+			s.transcript = area.value;
+			this.updateSaveButton();
+		};
+		area.readOnly = s.status === 'transcribing';
 	}
 
 	private renderMemoTab(body: HTMLElement): void {
 		const s = this.s;
 		body.createDiv({ cls: 'mh-hint', text: 'Your own notes. Used as context for the summary.' });
-		const area = body.createEl('textarea', {
-			cls: 'mh-textarea',
-			attr: { placeholder: 'Jot down agenda items or notes…' },
-		});
+		const area = this.keep(
+			'memo',
+			body.createEl('textarea', {
+				cls: 'mh-textarea',
+				attr: { placeholder: 'Jot down agenda items or notes…', 'aria-label': 'Memo' },
+			})
+		);
 		area.value = s.memo;
-		area.oninput = () => (s.memo = area.value);
+		area.oninput = () => {
+			s.memo = area.value;
+			this.updateSaveButton();
+		};
 	}
 
 	private renderActions(root: HTMLElement): void {
 		const s = this.s;
 		const actions = root.createDiv('mh-actions');
 
-		const save = actions.createEl('button', { cls: 'mh-primary-btn' });
+		const save = this.keep('save', actions.createEl('button', { cls: 'mh-primary-btn' }));
 		setIcon(save.createSpan(), 'save');
 		save.createSpan({ text: s.savedNotePath ? 'Saved ✓  Save again' : 'Save note' });
-		save.disabled = (!s.summary && !s.transcript) || this.plugin.isBusy();
-		save.onclick = () => {
-			const prev = s.savedNotePath;
-			if (prev && this.app.vault.getAbstractFileByPath(prev)) {
-				new SaveChoiceModal(
-					this.app,
-					prev,
-					() => void this.plugin.saveNote('replace'),
-					() => void this.plugin.saveNote('new')
-				).open();
-			} else {
-				void this.plugin.saveNote('new');
-			}
-		};
+		this.saveBtn = save;
+		this.updateSaveButton();
+		save.onclick = () => this.plugin.requestSaveNote();
 
-		const reset = actions.createEl('button', { cls: 'mh-ghost-btn mh-reset' });
+		const reset = this.keep('new', actions.createEl('button', { cls: 'mh-ghost-btn mh-reset' }));
 		setIcon(reset.createSpan(), 'rotate-ccw');
 		reset.createSpan({ text: 'New' });
 		reset.disabled = s.status === 'recording';
-		reset.onclick = () => {
-			if (this.plugin.isBusy()) {
-				new ConfirmModal(
-					this.app,
-					'A transcription or summary is in progress. Cancel it and start a new session?',
-					'Cancel run & start new',
-					() => {
-						this.plugin.cancelActive();
-						this.plugin.resetSession();
-					}
-				).open();
-			} else {
-				this.plugin.resetSession();
-			}
-		};
+		reset.onclick = () => void this.plugin.requestNewSession();
 
 		if (s.savedNotePath) {
-			const open = actions.createEl('button', { cls: 'mh-ghost-btn' });
+			const open = this.keep('open', actions.createEl('button', { cls: 'mh-ghost-btn' }));
 			setIcon(open.createSpan(), 'external-link');
 			open.createSpan({ text: 'Open' });
 			open.onclick = () => this.app.workspace.openLinkText(s.savedNotePath!, '', false);
 		}
 	}
 
+	/** Typing can make a meeting worth saving, or not, without a render. */
+	private updateSaveButton(): void {
+		if (this.saveBtn) this.saveBtn.disabled = !canSave(this.s) || this.plugin.isBusy();
+	}
+
 	private renderProgress(root: HTMLElement): void {
 		const s = this.s;
 		if (!s.progressLabel && !s.error) return;
 		const wrap = root.createDiv('mh-progress');
+		this.progressEl = wrap;
 		if (s.error) {
 			const err = wrap.createDiv('mh-error');
 			setIcon(err.createSpan('mh-error-icon'), 'alert-triangle');
@@ -687,10 +922,20 @@ export class ScuttlebuttView extends ItemView {
 			const row = wrap.createDiv('mh-progress-row');
 			row.createDiv({ cls: 'mh-progress-label', text: s.progressLabel });
 			if (s.status === 'transcribing' || s.status === 'summarizing') {
-				const cancel = row.createEl('button', { cls: 'mh-cancel-btn', text: 'Cancel' });
+				const cancel = this.keep('cancel', row.createEl('button', { cls: 'mh-cancel-btn', text: 'Cancel' }));
 				cancel.onclick = () => this.plugin.cancelActive();
 			}
 		}
+	}
+
+	/**
+	 * Take away a finished progress bar without re-rendering, which would move focus, the
+	 * caret, scroll positions and audio playback.
+	 */
+	clearProgress(): void {
+		if (this.s.error) return;
+		this.progressEl?.remove();
+		this.progressEl = null;
 	}
 
 	// ---- input handlers --------------------------------------------------
@@ -732,4 +977,13 @@ export class ScuttlebuttView extends ItemView {
 			'Add a context note…'
 		).open();
 	}
+}
+
+/** The tab an arrow, Home or End key moves to from tab `i` of `count`, or null for other keys. */
+export function arrowTarget(key: string, i: number, count: number): number | null {
+	if (key === 'ArrowRight') return (i + 1) % count;
+	if (key === 'ArrowLeft') return (i + count - 1) % count;
+	if (key === 'Home') return 0;
+	if (key === 'End') return count - 1;
+	return null;
 }

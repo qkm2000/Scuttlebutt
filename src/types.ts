@@ -70,6 +70,8 @@ export interface ScuttlebuttSettings {
 	updateCheckEnabled: boolean; // check GitHub for a newer release (at most once a day)
 	lastUpdateCheck: number; // epoch ms of the last check (throttle)
 	latestKnownVersion: string; // most recent version seen on GitHub
+	announcedVersion: string; // the version the update notice has already been shown for
+	clearedKeys: string[]; // API keys secure storage refused to remove, as "<device id>:stt|llm"
 }
 
 export const DEFAULT_DATE_FORMAT = 'dddd, MMMM Do YYYY, h:mm:ss a';
@@ -156,6 +158,8 @@ export const DEFAULT_SETTINGS: ScuttlebuttSettings = {
 	updateCheckEnabled: true,
 	lastUpdateCheck: 0,
 	latestKnownVersion: '',
+	announcedVersion: '',
+	clearedKeys: [],
 };
 
 export type SessionStatus =
@@ -167,6 +171,8 @@ export type SessionStatus =
 	| 'ready'
 	| 'saving'
 	| 'error';
+
+export type RunOption = 'diarize' | 'stream' | 'reasoningEffort';
 
 export type ReviewTab = 'summary' | 'transcript' | 'memo';
 
@@ -183,6 +189,7 @@ export interface MeetingSession {
 	diarize: boolean; // per-recording speaker identification (defaults from settings)
 	reasoningEffort: ReasoningLevel; // per-run LLM thinking level (defaults from settings)
 	stream: boolean; // per-run: stream the summary as it generates (defaults from settings)
+	chosenOptions: Set<RunOption>; // run options changed in the sidebar; the rest follow settings
 	reasoning: string; // captured model "thinking" for the summary, shown in review only
 	summary: string;
 	title: string;
@@ -197,7 +204,31 @@ export interface MeetingSession {
 	progressLabel: string;
 	progressPct: number;
 	savedNotePath: string | null;
+	savedFingerprint: string | null; // content as last written to a note; see session-guard.ts
+	audioRecorded: boolean; // audio was recorded here, so no source file exists elsewhere
+	recoveryId: string | null; // crash-recovery copy still held for this audio
+	startedAt: number | null; // when this audio was recorded; null for imports
+	savedAudioPath: string | null; // vault file already written for this audio
+	// What was last generated, so that hand edits can be told apart from it.
+	generatedSummary: string | null;
+	generatedTranscript: string | null;
+	generatedHeading: string | null; // title heading written into the summary
 }
+
+/** The typed and generated text that is kept with a recording for crash recovery. */
+export type SessionText = Pick<
+	MeetingSession,
+	| 'transcript'
+	| 'memo'
+	| 'summary'
+	| 'title'
+	| 'tags'
+	| 'participants'
+	| 'contextFiles'
+	| 'generatedSummary'
+	| 'generatedTranscript'
+	| 'generatedHeading'
+>;
 
 export function newSession(
 	diarizeDefault = false,
@@ -217,6 +248,7 @@ export function newSession(
 		diarize: diarizeDefault,
 		reasoningEffort: reasoningDefault,
 		stream: streamDefault,
+		chosenOptions: new Set(),
 		reasoning: '',
 		summary: '',
 		title: '',
@@ -231,6 +263,14 @@ export function newSession(
 		progressLabel: '',
 		progressPct: 0,
 		savedNotePath: null,
+		savedFingerprint: null,
+		audioRecorded: false,
+		recoveryId: null,
+		startedAt: null,
+		savedAudioPath: null,
+		generatedSummary: null,
+		generatedTranscript: null,
+		generatedHeading: null,
 	};
 }
 

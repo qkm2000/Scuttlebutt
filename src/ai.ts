@@ -22,6 +22,9 @@ import { ModelOption, ScuttlebuttSettings } from './types';
 
 const TEST_TIMEOUT = 10_000;
 
+/** Least time between streaming updates: each one re-parses and redraws the whole reply. */
+const DELTA_INTERVAL = 100;
+
 // Race a promise against a timeout. `ms <= 0` disables the timeout (wait
 // indefinitely) — used when a server's timeout is configured to 0.
 /**
@@ -40,6 +43,64 @@ function firstChoice(data: unknown): Record<string, unknown> | undefined {
 	return isRecord(first) ? first : undefined;
 }
 
+/** Settle with `promise`, or reject as soon as `signal` aborts, for requests that can't be cancelled. */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(new DOMException('Request cancelled', 'AbortError'));
+		signal.addEventListener('abort', onAbort, { once: true });
+		void promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+	});
+}
+
+/** The server answered with an error status. */
+export class HttpError extends Error {
+	constructor(
+		message: string,
+		readonly status: number
+	) {
+		super(message);
+	}
+}
+
+/** The server answered and said no. Sending the same request without streaming would not help. */
+class ServerError extends Error {}
+
+/** A refusal of the streaming request itself; the one-shot request may still work. */
+class StreamRefused extends Error {}
+
+/**
+ * Statuses that can mean "not like that": a bad request, method, format or parameter. Anything
+ * else (auth, missing model or route, rate limit, server failure) would fail the same way again.
+ */
+const RETRY_WITHOUT_STREAMING = new Set([400, 405, 406, 415, 422, 501]);
+
+/** The reply held thinking but no answer. Carries the thinking so it can still be shown. */
+export class ThinkingOnlyError extends Error {
+	constructor(
+		readonly reasoning: string,
+		message = 'The model returned only thinking and no summary.'
+	) {
+		super(message);
+	}
+}
+
+/** Statuses a server uses to reject parameters it doesn't know. */
+function rejectsParams(status: number): boolean {
+	return status === 400 || status === 422;
+}
+
+/**
+ * A chat reply. `truncated` means it stopped at the token limit, `endedEarly` that the
+ * stream closed without saying it was finished.
+ */
+interface Reply {
+	answer: string;
+	reasoning: string;
+	truncated: boolean;
+	endedEarly?: boolean;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Request'): Promise<T> {
 	if (!ms || ms <= 0) return promise;
 	return Promise.race([
@@ -48,6 +109,42 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Request'): Pro
 			window.setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms)
 		),
 	]);
+}
+
+/**
+ * A signal for one request: aborts with `outer`, or once `timeoutMs` passes (0 never does).
+ * `arm()` restarts the clock and `done()` must be called when the request is over.
+ */
+function abortScope(outer: AbortSignal | undefined, timeoutMs: number) {
+	const controller = new AbortController();
+	const abort = () => controller.abort();
+	if (outer?.aborted) abort();
+	else outer?.addEventListener('abort', abort, { once: true });
+	let timedOut = false;
+	let timer: number | null = null;
+	const disarm = () => {
+		if (timer !== null) window.clearTimeout(timer);
+		timer = null;
+	};
+	const arm = () => {
+		if (timeoutMs <= 0) return;
+		disarm();
+		timer = window.setTimeout(() => {
+			timedOut = true;
+			abort();
+		}, timeoutMs);
+	};
+	arm();
+	return {
+		signal: controller.signal,
+		abort,
+		arm,
+		timedOut: () => timedOut,
+		done: () => {
+			disarm();
+			outer?.removeEventListener('abort', abort);
+		},
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -65,7 +162,8 @@ export async function testEndpoint(endpoint: string, apiKey: string): Promise<Te
 		return { ok: false, message: 'No endpoint URL set', models: [] };
 	}
 	try {
-		const headers: Record<string, string> = {};
+		// Without these a cached reply can report success or failure for an old URL or key.
+		const headers: Record<string, string> = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
 		if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 		const resp = await withTimeout(
 			requestUrl({ url: joinUrl(endpoint, 'models'), method: 'GET', headers, throw: false }),
@@ -134,43 +232,29 @@ export class AIService {
 		signal?: AbortSignal
 	): Promise<{ status: number; text: string }> {
 		const started = Date.now();
-		const controller = new AbortController();
-		const onExternalAbort = () => controller.abort();
-		if (signal) {
-			if (signal.aborted) controller.abort();
-			else signal.addEventListener('abort', onExternalAbort, { once: true });
-		}
-		let timedOut = false;
-		const timer =
-			timeoutMs > 0
-				? window.setTimeout(() => {
-						timedOut = true;
-						controller.abort();
-				  }, timeoutMs)
-				: null;
+		const scope = abortScope(signal, timeoutMs);
 		try {
 			// window.fetch (not Obsidian's requestUrl) because only fetch can be aborted
 			// mid-flight via `signal`; requestUrl is uncancellable. It's used only as the
 			// CORS fallback below, where cancellation is unavailable anyway.
-			const resp = await window.fetch(url, { method: 'POST', headers, body, signal: controller.signal });
+			const resp = await window.fetch(url, { method: 'POST', headers, body, signal: scope.signal });
 			return { status: resp.status, text: await resp.text() };
 		} catch {
 			if (signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
-			if (timedOut) throw new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
+			if (scope.timedOut()) throw new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
 			// Not an abort and not a timeout — most often a CORS/network failure. Retry
 			// through requestUrl (no CORS check, but no cancellation either).
 			// Don't re-arm a fresh full timeout on the fallback leg — cap it at what's left,
 			// so the worst-case wait is ~1x the setting, not 2x.
 			const remaining = timeoutMs > 0 ? Math.max(1000, timeoutMs - (Date.now() - started)) : timeoutMs;
-			const resp = await withTimeout(
-				requestUrl({ url, method: 'POST', headers, body, throw: false }),
-				remaining,
-				label
+			// requestUrl ignores the signal, so stop waiting for it when the user cancels.
+			const resp = await abortable(
+				withTimeout(requestUrl({ url, method: 'POST', headers, body, throw: false }), remaining, label),
+				signal
 			);
 			return { status: resp.status, text: resp.text };
 		} finally {
-			if (timer !== null) window.clearTimeout(timer);
-			if (signal) signal.removeEventListener('abort', onExternalAbort);
+			scope.done();
 		}
 	}
 
@@ -195,7 +279,10 @@ export class AIService {
 		}
 
 		const { body, contentType } = buildMultipart(fields, { field: 'file', filename, type: mime, data });
-		const headers: Record<string, string> = { 'Content-Type': contentType };
+		// A multipart POST is "simple": without a header like this a server lacking CORS would
+		// do the whole job before fetch rejects, and requestUrl would then send it all again.
+		// This forces a preflight, so a blocked upload fails at once and never starts.
+		const headers: Record<string, string> = { 'Content-Type': contentType, 'Cache-Control': 'no-cache' };
 		if (this.settings.sttApiKey) headers['Authorization'] = 'Bearer ' + this.settings.sttApiKey;
 
 		const resp = await this.request(
@@ -207,7 +294,7 @@ export class AIService {
 			signal
 		);
 		if (resp.status < 200 || resp.status >= 300) {
-			throw new Error(`Transcription failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`);
+			throw new HttpError(`Transcription failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`, resp.status);
 		}
 		return { text: parseTranscriptResponse(resp.text), hasSpeakers: responseHasSpeakers(resp.text) };
 	}
@@ -228,6 +315,26 @@ export class AIService {
 		return { url: joinUrl(this.settings.llmEndpoint, 'chat/completions'), headers, params, maxTokens: maxTokens + headroom };
 	}
 
+	private chatBody(
+		system: string,
+		user: string,
+		maxTokens: number,
+		temperature: number,
+		/** Reasoning params and, when streaming, `stream`. */
+		extra: Record<string, unknown>
+	): string {
+		return JSON.stringify({
+			model: this.settings.llmModel,
+			messages: [
+				{ role: 'system', content: system },
+				{ role: 'user', content: user },
+			],
+			max_tokens: maxTokens,
+			temperature,
+			...extra,
+		});
+	}
+
 	/** One-shot chat completion. Returns the raw answer content and any separate reasoning. */
 	private async chatRaw(
 		system: string,
@@ -235,26 +342,24 @@ export class AIService {
 		maxTokens: number,
 		temperature: number,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
-	): Promise<{ content: string; reasoning: string }> {
+		reasoning?: ReasoningLevel,
+		/** The server has already rejected the reasoning params, so don't send them again. */
+		omitParams = false
+	): Promise<{ content: string; reasoning: string; truncated: boolean }> {
 		const env = this.chatEnvelope(maxTokens, reasoning);
-		const resp = await this.request(
-			env.url,
-			env.headers,
-			JSON.stringify({
-				model: this.settings.llmModel,
-				messages: [
-					{ role: 'system', content: system },
-					{ role: 'user', content: user },
-				],
-				max_tokens: env.maxTokens,
-				temperature,
-				...env.params,
-			}),
-			safeTimeoutMs(this.settings.llmTimeout),
-			'Summary',
-			signal
-		);
+		if (omitParams) env.params = {};
+		const send = (params: Record<string, unknown>) =>
+			this.request(
+				env.url,
+				env.headers,
+				this.chatBody(system, user, env.maxTokens, temperature, params),
+				safeTimeoutMs(this.settings.llmTimeout),
+				'Summary',
+				signal
+			);
+		let resp = await send(env.params);
+		// Strict servers reject the non-standard reasoning params: try once without them.
+		if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) resp = await send({});
 		if (resp.status < 200 || resp.status >= 300) {
 			throw new Error(`LLM request failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`);
 		}
@@ -268,7 +373,7 @@ export class AIService {
 		const msg = isRecord(choice?.message) ? choice.message : {};
 		const content = str(msg.content) || str(choice?.text);
 		const reasoningField = str(msg.reasoning_content) || str(msg.reasoning);
-		return { content, reasoning: reasoningField };
+		return { content, reasoning: reasoningField, truncated: choice?.finish_reason === 'length' };
 	}
 
 	/** One-shot chat that returns only the answer (thinking stripped). For title/tags. */
@@ -297,61 +402,100 @@ export class AIService {
 		temperature: number,
 		onDelta: (answer: string, reasoning: string) => void,
 		signal?: AbortSignal,
-		reasoning?: ReasoningLevel
-	): Promise<{ answer: string; reasoning: string }> {
+		reasoning?: ReasoningLevel,
+		/** Told when the server rejects the reasoning params, even if the request then fails. */
+		onParamsRejected?: () => void
+	): Promise<Reply> {
 		const env = this.chatEnvelope(maxTokens, reasoning);
 		const headers = { ...env.headers, Accept: 'text/event-stream' };
-		const controller = new AbortController();
-		const onExternalAbort = () => controller.abort();
-		if (signal) {
-			if (signal.aborted) controller.abort();
-			else signal.addEventListener('abort', onExternalAbort, { once: true });
-		}
 		const timeoutMs = safeTimeoutMs(this.settings.llmTimeout);
-		let timedOut = false;
-		// Idle timeout: reset on every chunk so a healthy (but slow) stream is never cut;
-		// only a genuine stall — no token for the whole window — aborts it.
-		let timer: number | null = null;
-		const arm = () => {
-			if (timeoutMs <= 0) return;
-			if (timer !== null) window.clearTimeout(timer);
-			timer = window.setTimeout(() => {
-				timedOut = true;
-				controller.abort();
-			}, timeoutMs);
-		};
-		arm();
+		// Idle timeout: re-armed on every chunk so a healthy (but slow) stream is never cut;
+		// only a genuine stall (no token for the whole window) aborts it.
+		const scope = abortScope(signal, timeoutMs);
 
 		let contentRaw = '';
 		let reasoningField = '';
+		let truncated = false;
+		let finished = false; // saw `[DONE]` or a finish_reason
+		let choiceSeen = false; // the server is streaming a reply
+		let complete = false;
+		let errorEvent = false; // the last `event:` line said the next data is an error
 		const combined = () => {
 			const split = splitReasoning(contentRaw);
 			const reasoning = [reasoningField.trim(), split.reasoning].filter(Boolean).join('\n').trim();
-			return { answer: split.answer, reasoning };
+			return { answer: split.answer, reasoning, truncated };
+		};
+		// Throttled, with a trailing call so a pause still shows the latest text.
+		let lastDelta = 0;
+		let pendingDelta: number | null = null;
+		const sendDelta = () => {
+			pendingDelta = null;
+			lastDelta = Date.now();
+			const c = combined();
+			onDelta(c.answer, c.reasoning);
+		};
+		const dropPendingDelta = () => {
+			if (pendingDelta !== null) window.clearTimeout(pendingDelta);
+			pendingDelta = null;
+		};
+		const queueDelta = () => {
+			if (pendingDelta !== null) return;
+			const wait = lastDelta + DELTA_INTERVAL - Date.now();
+			if (wait <= 0) sendDelta();
+			else pendingDelta = window.setTimeout(sendDelta, wait);
+		};
+		const readLine = (raw: string) => {
+			const line = raw.trim();
+			if (line.startsWith('event:')) errorEvent = line.slice(6).trim() === 'error';
+			if (!line.startsWith('data:')) return;
+			const data = line.slice(5).trim();
+			if (data === '[DONE]') {
+				finished = true;
+				return;
+			}
+			let json: unknown;
+			try {
+				json = JSON.parse(data);
+			} catch {
+				if (errorEvent) throw new ServerError(`LLM request failed: ${truncate(data, 200)}`);
+				return; // keep-alive or partial JSON
+			}
+			if (errorEvent || (isRecord(json) && (json.error || json.object === 'error'))) {
+				const error = isRecord(json) && isRecord(json.error) ? json.error : json;
+				const message = isRecord(error) ? str(error.message) : '';
+				throw new ServerError(`LLM request failed: ${truncate(message || data, 200)}`);
+			}
+			const choice = firstChoice(json);
+			if (choice) choiceSeen = true;
+			if (choice?.finish_reason) finished = true;
+			const delta = isRecord(choice?.delta) ? choice.delta : {};
+			if (typeof delta.content === 'string') contentRaw += delta.content;
+			if (typeof delta.reasoning_content === 'string') reasoningField += delta.reasoning_content;
+			else if (typeof delta.reasoning === 'string') reasoningField += delta.reasoning;
+			if (choice?.finish_reason === 'length') truncated = true;
 		};
 
 		try {
+			const send = (params: Record<string, unknown>) =>
+				window.fetch(env.url, {
+					method: 'POST',
+					headers,
+					body: this.chatBody(system, user, env.maxTokens, temperature, { stream: true, ...params }),
+					signal: scope.signal,
+				});
 			// window.fetch (not Obsidian's requestUrl) because requestUrl can neither stream
 			// an SSE response nor be aborted mid-flight; both are essential here.
-			const resp = await window.fetch(env.url, {
-				method: 'POST',
-				headers,
-				body: JSON.stringify({
-					model: this.settings.llmModel,
-					messages: [
-						{ role: 'system', content: system },
-						{ role: 'user', content: user },
-					],
-					max_tokens: env.maxTokens,
-					temperature,
-					stream: true,
-					...env.params,
-				}),
-				signal: controller.signal,
-			});
+			let resp = await send(env.params);
+			// Strict servers reject the non-standard reasoning params: try once without them.
+			if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) {
+				onParamsRejected?.();
+				scope.arm();
+				resp = await send({});
+			}
 			if (!resp.ok) {
 				const errText = await resp.text().catch(() => '');
-				throw new Error(`LLM request failed (HTTP ${resp.status}): ${truncate(errText, 200)}`);
+				const message = `LLM request failed (HTTP ${resp.status}): ${truncate(errText, 200)}`;
+				throw RETRY_WITHOUT_STREAMING.has(resp.status) ? new StreamRefused(message) : new ServerError(message);
 			}
 			if (!resp.body) throw new Error('Streaming not supported by this response.');
 
@@ -361,42 +505,40 @@ export class AIService {
 			for (;;) {
 				const { done, value } = await reader.read();
 				if (done) break;
-				arm(); // healthy stream: reset the idle timer on every chunk
+				scope.arm(); // healthy stream: reset the idle timer on every chunk
 				buffer += decoder.decode(value, { stream: true });
 				let nl: number;
 				while ((nl = buffer.indexOf('\n')) !== -1) {
-					const line = buffer.slice(0, nl).replace(/\r$/, '').trim();
+					readLine(buffer.slice(0, nl));
 					buffer = buffer.slice(nl + 1);
-					if (!line.startsWith('data:')) continue;
-					const data = line.slice(5).trim();
-					if (data === '[DONE]') continue;
-					try {
-						const json: unknown = JSON.parse(data);
-						const choice = firstChoice(json);
-						const delta = isRecord(choice?.delta) ? choice.delta : {};
-						if (typeof delta.content === 'string') contentRaw += delta.content;
-						if (typeof delta.reasoning_content === 'string') reasoningField += delta.reasoning_content;
-						else if (typeof delta.reasoning === 'string') reasoningField += delta.reasoning;
-					} catch {
-						/* keep-alive or partial JSON — ignore */
-					}
 				}
-				const c = combined();
-				onDelta(c.answer, c.reasoning);
+				queueDelta();
 			}
+			// The last line need not end in a newline.
+			readLine(buffer + decoder.decode());
 			const c = combined();
+			const endedEarly = !finished;
 			// A server that ignored `stream:true` sends no SSE `data:` lines, leaving us with
-			// nothing — signal the caller to fall back to a one-shot request.
-			if (!c.answer && !c.reasoning) throw new Error('No streamed content received.');
+			// nothing: signal the caller to fall back to a one-shot request.
+			if (!c.answer && !c.reasoning && !c.truncated) {
+				if (endedEarly && choiceSeen) {
+					throw new ServerError('The connection closed before the summary was written.');
+				}
+				throw new Error('No streamed content received.');
+			}
+			dropPendingDelta();
 			onDelta(c.answer, c.reasoning);
-			return c;
+			complete = true;
+			return { ...c, endedEarly };
 		} catch (err) {
 			if (signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
-			if (timedOut) throw new Error(`Summary timed out after ${Math.round(timeoutMs / 1000)}s`);
+			if (scope.timedOut()) throw new Error(`Summary timed out after ${Math.round(timeoutMs / 1000)}s`);
 			throw err;
 		} finally {
-			if (timer !== null) window.clearTimeout(timer);
-			if (signal) signal.removeEventListener('abort', onExternalAbort);
+			dropPendingDelta();
+			// Leaving early would otherwise hold the connection open.
+			if (!complete) scope.abort();
+			scope.done();
 		}
 	}
 
@@ -406,6 +548,8 @@ export class AIService {
 			memo: string;
 			participants: string;
 			contextDocs: { path: string; content: string }[];
+			/** When the meeting happened. Defaults to now. */
+			date?: Date;
 		},
 		opts: {
 			signal?: AbortSignal;
@@ -413,11 +557,11 @@ export class AIService {
 			/** When given, stream the summary and call this as tokens arrive. */
 			onDelta?: (answer: string, reasoning: string) => void;
 		} = {}
-	): Promise<{ summary: string; reasoning: string }> {
+	): Promise<{ summary: string; reasoning: string; truncated?: boolean; endedEarly?: boolean }> {
 		const system = this.settings.summaryPrompt.replace(/\{\{\s*language\s*\}\}/g, this.settings.language || 'English');
 		const parts: string[] = [];
 		parts.push('# Context');
-		parts.push(`Current date: ${todayStamp(new Date())}`);
+		parts.push(`Current date: ${todayStamp(input.date ?? new Date())}`);
 		if (input.participants.trim()) parts.push(`Participants: ${input.participants.trim()}`);
 
 		if (input.contextDocs.length > 0) {
@@ -434,30 +578,60 @@ export class AIService {
 		parts.push(input.transcript.trim() || '(empty)');
 		const user = parts.join('\n');
 
+		let reply: Reply | null = null;
+		let paramsRejected = false;
 		if (opts.onDelta) {
 			try {
-				const r = await this.chatStream(
+				reply = await this.chatStream(
 					system,
 					user,
 					this.settings.summaryMaxTokens,
 					0.3,
 					opts.onDelta,
 					opts.signal,
-					opts.reasoning
+					opts.reasoning,
+					() => (paramsRejected = true)
 				);
-				return { summary: stripCodeFences(r.answer), reasoning: r.reasoning };
 			} catch (err) {
-				// A cancel or timeout is terminal; anything else (e.g. a server without CORS
-				// that can't stream over fetch) falls back to a one-shot request.
+				// A cancel, timeout or error from the server is terminal; anything else (a refusal to
+				// stream, or a server without CORS that can't stream over fetch) falls back to a
+				// one-shot request.
 				if ((err instanceof Error && err.name === 'AbortError') || opts.signal?.aborted) throw err;
-				if (/timed out/i.test(errorMessage(err))) throw err;
+				// The timeout test must not read a refusal's body, which is the server's wording.
+				if (!(err instanceof StreamRefused) && (err instanceof ServerError || /timed out/i.test(errorMessage(err)))) {
+					throw err;
+				}
 				console.warn('Scuttlebutt: streaming failed, falling back to a one-shot request', err);
 			}
 		}
-		const raw = await this.chatRaw(system, user, this.settings.summaryMaxTokens, 0.3, opts.signal, opts.reasoning);
-		const split = splitReasoning(raw.content);
-		const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
-		return { summary: stripCodeFences(split.answer), reasoning };
+		if (!reply) {
+			const raw = await this.chatRaw(
+				system,
+				user,
+				this.settings.summaryMaxTokens,
+				0.3,
+				opts.signal,
+				opts.reasoning,
+				paramsRejected
+			);
+			const split = splitReasoning(raw.content);
+			const reasoning = [raw.reasoning.trim(), split.reasoning].filter(Boolean).join('\n').trim();
+			reply = { answer: split.answer, reasoning, truncated: raw.truncated };
+		}
+		const summary = stripCodeFences(reply.answer);
+		if (!summary && reply.truncated) {
+			throw new Error(
+				'The model spent its whole token budget on thinking and wrote no summary. ' +
+					'Raise the summary length limit or lower the reasoning effort in settings.'
+			);
+		}
+		if (!summary && reply.endedEarly) {
+			const message = 'The connection closed before the summary was written.';
+			if (reply.reasoning) throw new ThinkingOnlyError(reply.reasoning, message);
+			throw new Error(message);
+		}
+		if (!summary && reply.reasoning) throw new ThinkingOnlyError(reply.reasoning);
+		return { summary, reasoning: reply.reasoning, truncated: reply.truncated, endedEarly: reply.endedEarly };
 	}
 
 	async generateTitle(content: string, signal?: AbortSignal, reasoning?: ReasoningLevel): Promise<string> {
@@ -471,7 +645,8 @@ export class AIService {
 			`- If the note is empty or has no meaningful content, output exactly: <EMPTY>`;
 		const user = `<note>\n${content}\n</note>\n\nNow, give me a SUPER CONCISE title for the above note. Only about the topic of the meeting.`;
 		const out = (await this.chat(system, user, 64, 0.3, signal, reasoning)).trim();
-		if (!out || out === '<EMPTY>') return '';
+		// Models also write it quoted, bare or with a full stop.
+		if (!out || out.replace(/[^\p{L}\p{N}]/gu, '').toUpperCase() === 'EMPTY') return '';
 		return sanitizeTitle(out);
 	}
 

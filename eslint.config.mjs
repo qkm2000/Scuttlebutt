@@ -1,4 +1,7 @@
 import obsidianmd from 'eslint-plugin-obsidianmd';
+import tseslint from 'typescript-eslint';
+
+const TESTS = ['tests/**/*.ts'];
 
 export default [
 	{
@@ -10,12 +13,30 @@ export default [
 			'esbuild.js',
 			'esbuild.test.js',
 			'eslint.config.mjs',
-			// Tests run under Node's test runner, aren't shipped, and aren't in the
-			// src-only tsconfig, so keep them out of the type-aware project lint.
-			'tests/**',
 		],
 	},
-	...obsidianmd.configs.recommended,
+	// The Obsidian rules are about the shipped plugin. Tests run under Node, against stubs.
+	...obsidianmd.configs.recommended.map((c) => ({ ...c, ignores: [...(c.ignores ?? []), ...TESTS] })),
+	...tseslint.configs.recommendedTypeChecked.map((c) => ({ ...c, files: TESTS })),
+	{
+		files: TESTS,
+		languageOptions: {
+			parserOptions: {
+				project: './tsconfig.test.json',
+				tsconfigRootDir: import.meta.dirname,
+			},
+		},
+		rules: {
+			// Fakes match async interfaces without having anything to await.
+			'@typescript-eslint/require-await': 'off',
+			// node:test's test() returns a promise that the runner itself waits for.
+			'@typescript-eslint/no-floating-promises': 'off',
+			// Tests put a real method aside and restore it, always calling it with its own `this`.
+			'@typescript-eslint/unbound-method': 'off',
+			// Stubs name the parameters they accept and ignore with a leading underscore.
+			'@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
+		},
+	},
 	{
 		files: ['src/**/*.ts'],
 		languageOptions: {

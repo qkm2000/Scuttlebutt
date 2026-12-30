@@ -1,3 +1,6 @@
+/** Why a recording ended without being asked to. */
+export type StopReason = 'mic-lost' | 'sources-lost' | 'error';
+
 export class MeetingRecorder {
 	private mediaRecorder: MediaRecorder | null = null;
 	private stream: MediaStream | null = null;
@@ -6,19 +9,20 @@ export class MeetingRecorder {
 	private chunks: Blob[] = [];
 	private mimeType = 'audio/webm';
 	private starting = false;
-
-	isRecording(): boolean {
-		return this.mediaRecorder?.state === 'recording';
-	}
-
-	isPaused(): boolean {
-		return this.mediaRecorder?.state === 'paused';
-	}
+	private aborts = 0; // lets a start() still waiting on a permission prompt see an abort()
+	private stopPromise: Promise<Blob> | null = null;
+	// Set while a stop() is waiting for the recorder; resolves it with the captured chunks.
+	private settleStop: (() => void) | null = null;
 
 	/** True while a recording exists and is either capturing or paused. */
 	isActive(): boolean {
 		const st = this.mediaRecorder?.state;
 		return st === 'recording' || st === 'paused';
+	}
+
+	/** True from start until the chunks have been handed over, even if the browser already stopped. */
+	hasRecording(): boolean {
+		return this.mediaRecorder !== null;
 	}
 
 	pause(): void {
@@ -33,19 +37,43 @@ export class MeetingRecorder {
 		inputDeviceId?: string;
 		systemAudioDeviceId?: string;
 		captureSystemAudio: boolean;
-	}): Promise<{ systemAudio: boolean }> {
+		/** Called with each chunk as it is captured. */
+		onChunk?: (chunk: Blob) => void;
+		/** Called once if the recording ends without stop() being called (e.g. mic unplugged). */
+		onUnexpectedStop?: (blob: Blob, reason: StopReason) => void;
+		/** Called if one source is lost but recording carries on with the others. */
+		onSourceLost?: (lost: string, remaining: string) => void;
+	}): Promise<{ systemAudio: boolean; micFallback?: boolean }> {
 		// A re-entrant start (double-click, ribbon + command) is a no-op — otherwise the
 		// second call orphans the first mic MediaStream, leaving the mic captured.
-		if (this.starting || this.isRecording()) return { systemAudio: false };
+		// The same goes for a paused or not-yet-finalized recording, whose chunks must survive.
+		if (this.starting || this.isActive() || this.hasRecording()) return { systemAudio: false };
 		this.starting = true;
+		const aborts = this.aborts;
+		const abandoned = () => this.aborts !== aborts;
 		try {
 		// Microphone — the base track. Mic processing (echo cancellation, noise
 		// suppression) is on; a system/loopback source below is captured raw so that
 		// processing doesn't gate it.
 		const micConstraints: MediaTrackConstraints = { echoCancellation: true, noiseSuppression: true };
 		if (opts.inputDeviceId) micConstraints.deviceId = { exact: opts.inputDeviceId };
-		const micStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: micConstraints });
+		let micStream: MediaStream;
+		let micFallback = false;
+		try {
+			micStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: micConstraints });
+		} catch (err) {
+			// Only a missing device falls back. A refusal must stay a refusal.
+			const name = (err as { name?: string } | null)?.name;
+			if (!opts.inputDeviceId || (name !== 'OverconstrainedError' && name !== 'NotFoundError')) throw err;
+			delete micConstraints.deviceId;
+			micStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: micConstraints });
+			micFallback = true;
+		}
 		this.sources = [micStream];
+		if (abandoned()) {
+			this.cleanup();
+			return { systemAudio: false };
+		}
 		let systemAudio = false;
 
 		// System audio as a second *input* device (e.g. a BlackHole/aggregate loopback
@@ -55,7 +83,13 @@ export class MeetingRecorder {
 			try {
 				const sysStream = await navigator.mediaDevices.getUserMedia({
 					video: false,
-					audio: { deviceId: { exact: opts.systemAudioDeviceId } },
+					// Processing is on by default and would gate or muffle the remote side.
+					audio: {
+						deviceId: { exact: opts.systemAudioDeviceId },
+						echoCancellation: false,
+						noiseSuppression: false,
+						autoGainControl: false,
+					},
 				});
 				this.sources.push(sysStream);
 				systemAudio = true;
@@ -83,19 +117,61 @@ export class MeetingRecorder {
 			}
 		}
 
+		if (abandoned()) {
+			this.cleanup();
+			return { systemAudio: false };
+		}
+
 		// A single source records directly; multiple sources are mixed into one track.
 		this.stream = this.sources.length > 1 ? this.mix(this.sources) : micStream;
 
 		const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
 		this.mimeType = candidates.find((t) => MediaRecorder.isTypeSupported(t)) ?? 'audio/webm';
 
-		this.mediaRecorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
+		const recorder = new MediaRecorder(this.stream, { mimeType: this.mimeType });
+		this.mediaRecorder = recorder;
 		this.chunks = [];
-		this.mediaRecorder.ondataavailable = (e) => {
-			if (e.data && e.data.size > 0) this.chunks.push(e.data);
+		// Events can arrive after abort() or cleanup, so each handler checks it is still current.
+		recorder.ondataavailable = (e) => {
+			if (this.mediaRecorder !== recorder || !e.data || e.data.size === 0) return;
+			this.chunks.push(e.data);
+			opts.onChunk?.(e.data);
 		};
-		this.mediaRecorder.start(1000);
-		return { systemAudio };
+		// A recorder that stops without reporting an error has lost its input.
+		let reason: StopReason = this.sources.length > 1 ? 'sources-lost' : 'mic-lost';
+		recorder.onstop = () => {
+			if (this.mediaRecorder !== recorder) return;
+			if (this.settleStop) {
+				this.settleStop();
+				return;
+			}
+			const blob = this.takeBlob();
+			opts.onUnexpectedStop?.(blob, reason);
+		};
+		// An error is followed by a final chunk and `stop`, so finalizing waits for those.
+		// Ask for the stop in case the recorder hasn't gone inactive by itself.
+		recorder.onerror = (e) => {
+			console.warn('Scuttlebutt: recorder error', e);
+			reason = 'error';
+			if (this.mediaRecorder === recorder && recorder.state !== 'inactive') recorder.stop();
+		};
+		recorder.start(1000);
+		// `ended` only fires when the device goes away, never for tracks we stop ourselves.
+		const live = new Set(this.sources);
+		const kind = (s: MediaStream) => (s === micStream ? 'microphone' : 'system audio');
+		for (const source of this.sources) {
+			for (const track of source.getAudioTracks()) {
+				track.addEventListener('ended', () => {
+					if (this.mediaRecorder !== recorder || !live.delete(source)) return;
+					if (live.size > 0) {
+						opts.onSourceLost?.(kind(source), [...new Set([...live].map(kind))].join(' and '));
+					} else if (recorder.state !== 'inactive') {
+						recorder.stop();
+					}
+				});
+			}
+		}
+		return { systemAudio, micFallback };
 		} catch (err) {
 			// A failure after getUserMedia (e.g. the MediaRecorder ctor throwing) must not
 			// leave mic/loopback tracks or the AudioContext open.
@@ -119,18 +195,34 @@ export class MeetingRecorder {
 	}
 
 	stop(): Promise<Blob> {
-		return new Promise((resolve) => {
-			if (!this.mediaRecorder) {
-				resolve(new Blob());
-				return;
-			}
-			this.mediaRecorder.onstop = () => {
-				const blob = new Blob(this.chunks, { type: this.mimeType });
-				this.cleanup();
-				resolve(blob);
+		if (this.stopPromise) return this.stopPromise;
+		const recorder = this.mediaRecorder;
+		if (!recorder) return Promise.resolve(new Blob());
+		const promise = new Promise<Blob>((resolve) => {
+			this.settleStop = () => {
+				this.settleStop = null;
+				this.stopPromise = null;
+				resolve(this.takeBlob());
 			};
-			this.mediaRecorder.stop();
 		});
+		this.stopPromise = promise;
+		if (recorder.state === 'inactive') {
+			// The browser stopped it first. Its last chunk and `stop` event may still be queued,
+			// so give them a moment, but don't hang if they have already gone by.
+			window.setTimeout(() => {
+				if (this.mediaRecorder === recorder) this.settleStop?.();
+			}, 500);
+		} else {
+			recorder.stop();
+		}
+		return promise;
+	}
+
+	/** Build the recording from the captured chunks and release every device. */
+	private takeBlob(): Blob {
+		const blob = new Blob(this.chunks, { type: this.mimeType });
+		this.cleanup();
+		return blob;
 	}
 
 	getMimeType(): string {
@@ -157,9 +249,18 @@ export class MeetingRecorder {
 	}
 
 	abort() {
-		if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+		this.aborts++;
+		// A stop() already in flight still gets its chunks.
+		if (this.settleStop) {
+			this.settleStop();
+			return;
+		}
+		const recorder = this.mediaRecorder;
+		// Detach first, so the `stop` this causes isn't taken for an unexpected one.
+		this.mediaRecorder = null;
+		if (recorder && recorder.state !== 'inactive') {
 			try {
-				this.mediaRecorder.stop();
+				recorder.stop();
 			} catch {
 				/* ignore */
 			}

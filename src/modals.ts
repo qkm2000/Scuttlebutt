@@ -1,11 +1,15 @@
 import { App, FuzzySuggestModal, Modal, TFile } from 'obsidian';
 
 export class ConfirmModal extends Modal {
+	private confirmed = false;
+
 	constructor(
 		app: App,
 		private message: string,
 		private confirmLabel: string,
-		private onConfirm: () => void
+		private onConfirm: () => void,
+		/** Called when the modal closes any other way: Cancel, Esc or clicking outside. */
+		private onDismiss?: () => void
 	) {
 		super(app);
 	}
@@ -15,6 +19,7 @@ export class ConfirmModal extends Modal {
 		const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
 		const confirm = row.createEl('button', { cls: 'mod-warning', text: this.confirmLabel });
 		confirm.onclick = () => {
+			this.confirmed = true;
 			this.close();
 			this.onConfirm();
 		};
@@ -24,6 +29,42 @@ export class ConfirmModal extends Modal {
 
 	onClose(): void {
 		this.contentEl.empty();
+		if (!this.confirmed) this.onDismiss?.();
+	}
+}
+
+export type RecoveryChoice = 'restore' | 'delete' | 'later';
+
+/** Offers one recording left over from an earlier session. Dismissing it means "Later". */
+export class RecoveryModal extends Modal {
+	private choice: RecoveryChoice = 'later';
+
+	constructor(
+		app: App,
+		private description: string,
+		private onChoice: (choice: RecoveryChoice) => void
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.contentEl.createEl('p', { text: this.description });
+		const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
+		const button = (text: string, choice: RecoveryChoice, cls: string) => {
+			const el = row.createEl('button', { cls, text });
+			el.onclick = () => {
+				this.choice = choice;
+				this.close();
+			};
+		};
+		button('Restore', 'restore', 'mod-cta');
+		button('Delete', 'delete', 'mod-warning');
+		button('Later', 'later', '');
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+		this.onChoice(this.choice);
 	}
 }
 

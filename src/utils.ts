@@ -3,7 +3,7 @@
  *
  * Everything here is free of the `obsidian` runtime and of DOM/`window` access,
  * so it can be unit-tested with Node's built-in test runner. Keep it that way:
- * anything that touches the Obsidian API or the DOM belongs in main.ts.
+ * anything that touches the Obsidian API or the DOM belongs elsewhere.
  */
 
 /** Join a base URL and a path with exactly one slash between them. */
@@ -53,24 +53,62 @@ export function sanitizeTitle(raw: string): string {
 
 /** Make a string safe as a file name (no path separators or reserved chars). */
 export function sanitizeFileName(raw: string): string {
-	return (
-		raw
-			.replace(/[\\/:*?"<>|#^[\]]/g, '')
-			.replace(/\s+/g, ' ')
-			.trim()
-			.slice(0, 120) || 'Meeting'
-	);
+	const clean = raw
+		.replace(/[\\/:*?"<>|#^[\]]/g, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	// Many file systems allow 255 bytes, not characters. The rest is room for a suffix and extension.
+	const encoder = new TextEncoder();
+	let name = '';
+	let bytes = 0;
+	for (const char of clean) {
+		bytes += encoder.encode(char).length;
+		if (name.length + char.length > 120 || bytes > 200) break;
+		name += char;
+	}
+	return name.trim() || 'Meeting';
 }
 
-/** Normalize a free-form tag into a valid, readable Obsidian tag (no spaces). */
+/**
+ * Normalize a free-form tag into a valid, readable Obsidian tag (no spaces). Letters of any
+ * script and emoji are kept. Returns '' for a purely numeric tag: Obsidian does not accept
+ * one, and inventing a prefix would tag the note with something the user never wrote.
+ */
 export function normalizeTag(raw: string): string {
-	return raw
+	const tag = raw
 		.replace(/^#+/, '')
 		.trim()
 		.replace(/\s+/g, '-')
-		.replace(/[^A-Za-z0-9_\-/]/g, '')
+		// \u200d joins multi-part emoji (and letters in some scripts).
+		.replace(/[^\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d_\-/]/gu, '')
 		.replace(/-+/g, '-')
 		.replace(/^-+|-+$/g, '');
+	return /^\p{N}+$/u.test(tag) ? '' : tag;
+}
+
+/** `current` followed by up to `max` generated tags it doesn't already have, ignoring case. */
+export function mergeTags(current: string[], generated: string[], max = 5): string[] {
+	const seen = new Set(current.map((t) => t.toLowerCase()));
+	const added: string[] = [];
+	for (const t of generated) {
+		const key = t.toLowerCase();
+		if (added.length >= max || seen.has(key)) continue;
+		seen.add(key);
+		added.push(t);
+	}
+	return [...current, ...added];
+}
+
+/**
+ * Point the summary's generated title heading at `title`. Returns null (leave it alone) when
+ * the first line is no longer the heading we wrote, i.e. the user changed or removed it.
+ */
+export function retitleSummary(summary: string, generated: string, title: string): string | null {
+	const lines = summary.split('\n');
+	const i = lines.findIndex((l) => l.trim() !== '');
+	if (i < 0 || lines[i].trim() !== `# ${generated}`) return null;
+	lines[i] = `# ${title}`;
+	return lines.join('\n');
 }
 
 /**
@@ -268,6 +306,10 @@ export function parseTranscriptResponse(rawText: string): string {
 	try {
 		data = JSON.parse(rawText);
 	} catch {
+		// A login or error page served with HTTP 200 must not become the transcript.
+		if (/^\s*<(!doctype|html|head|body)\b/i.test(rawText)) {
+			throw new Error('The transcription endpoint returned a web page, not a transcript. Check the endpoint URL.');
+		}
 		return rawText.trim();
 	}
 	if (typeof data === 'string') return data.trim();
@@ -275,17 +317,20 @@ export function parseTranscriptResponse(rawText: string): string {
 	const segments = Array.isArray(data.segments) ? data.segments : null;
 	// Speaker-labeled segments (diarization) take priority — otherwise we'd flatten
 	// the transcript and lose the "who said what" the diarizer worked to produce.
-	if (segments && segments.some(segmentHasSpeaker)) {
-		return formatDiarizedSegments(segments);
-	}
-	if (data.text) return str(data.text).trim();
-	if (segments) {
-		return segments.map((s) => (isRecord(s) ? str(s.text) : '')).join(' ').trim();
-	}
-	if (data.transcript) return str(data.transcript).trim();
-	const deep = deepTranscript(data);
-	if (deep !== null) return deep.trim();
-	return rawText.trim();
+	const turns = segments && segments.some(segmentHasSpeaker) ? formatDiarizedSegments(segments) : '';
+	if (turns) return turns;
+	// Some servers send an empty `text` with the words elsewhere, so a blank field isn't final.
+	const fields = [
+		typeof data.text === 'string' ? data.text : null,
+		segments ? segments.map((s) => (isRecord(s) ? str(s.text) : '')).join(' ') : null,
+		typeof data.transcript === 'string' ? data.transcript : null,
+		deepTranscript(data),
+	].filter((f): f is string => f !== null);
+	const found = fields.find((f) => f.trim());
+	if (found !== undefined) return found.trim();
+	// Blank everywhere is a real answer (silence), not a reason to return the raw JSON.
+	if (fields.length > 0) return '';
+	throw new Error(`The transcription endpoint returned no text: ${truncate(rawText.trim(), 200)}`);
 }
 
 /** Pull `results.channels[0].alternatives[0].transcript` (Deepgram-style) if present. */
@@ -299,12 +344,19 @@ function deepTranscript(data: JsonRecord): string | null {
 	return str(alt.transcript);
 }
 
-/** Quote a value for YAML frontmatter when it contains characters that need it. */
+const YAML_ESCAPES: Record<string, string> = { '\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+/**
+ * A double-quoted YAML scalar. Always quoted: bare values such as `true`, `null`, `123` or
+ * `- x` would change type or break the frontmatter.
+ */
 export function yamlString(value: string): string {
-	if (/[:#[\]{}",&*!|>%@`\\]/.test(value) || /^\s|\s$/.test(value)) {
-		return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
-	}
-	return value;
+	// Control characters and the Unicode line breaks can't appear raw inside the quotes.
+	// eslint-disable-next-line no-control-regex -- matching them is the point
+	const escaped = value.replace(/[\\"\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => {
+		return YAML_ESCAPES[c] ?? '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0');
+	});
+	return `"${escaped}"`;
 }
 
 /** Build an Obsidian callout block, prefixing every line of `content` with `> `. */
@@ -317,25 +369,81 @@ export function calloutBlock(type: string, title: string, content: string, colla
 	return `${head}\n${body}`;
 }
 
+/** Indexes of the `# ` headings in `lines`. A `# ` inside a code block is a comment, not a heading. */
+function topHeadings(lines: string[]): number[] {
+	const found: number[] = [];
+	let fence = ''; // the marker that opened the current code block
+	lines.forEach((line, i) => {
+		const [, marker, rest] = /^\s*(`{3,}|~{3,})(.*)/.exec(line) ?? [];
+		if (fence) {
+			// Closed by the same character, at least as many of them, and nothing after.
+			if (marker?.startsWith(fence) && !rest.trim()) fence = '';
+		} else if (marker && !(marker[0] === '`' && rest.includes('`'))) {
+			fence = marker;
+		} else if (/^#\s+/.test(line)) {
+			found.push(i);
+		}
+	});
+	return found;
+}
+
 /**
  * Give the summary exactly one top-level heading: `headingText` (the meeting
- * title). If the model emitted its own H1, it's replaced; otherwise one is
- * prepended above the overview. Any *other* H1s in the body are demoted to H2,
- * so there's a single title heading and every section stays `##` or smaller.
+ * title). A lone H1 at the top is the model's own title and is replaced. Otherwise
+ * the title is prepended and every other H1 is demoted to H2, so no section
+ * heading is lost and every section stays `##` or smaller.
  */
 export function structureSummary(summary: string, headingText: string): string {
 	const lines = summary.replace(/^\s+/, '').split('\n');
-	let i = 0;
-	while (i < lines.length && lines[i].trim() === '') i++;
-	if (i < lines.length && /^#\s+/.test(lines[i])) {
-		lines[i] = `# ${headingText}`;
-	} else {
-		lines.splice(i, 0, `# ${headingText}`, '');
-	}
-	for (let j = i + 1; j < lines.length; j++) {
-		if (/^#\s+/.test(lines[j])) lines[j] = '#' + lines[j];
-	}
+	const headings = topHeadings(lines);
+	const title = `# ${headingText}`;
+	// The title itself at the top is kept even among others, so it isn't written twice.
+	const hasTitle = headings[0] === 0 && (headings.length === 1 || lines[0].trim() === title);
+	if (hasTitle) headings.shift();
+	for (const i of headings) lines[i] = '#' + lines[i];
+	if (hasTitle) lines[0] = title;
+	else lines.unshift(title, '');
 	return lines.join('\n').trim();
+}
+
+// Languages that are only ever displayed. Any other name may belong to a plugin that runs the
+// block (dataviewjs, say), and Mermaid diagrams can load remote images.
+const PLAIN_CODE_LANGUAGES = new Set(
+	(
+		'text txt plaintext md markdown json yaml yml toml ini csv xml html css diff sql bash sh shell zsh ' +
+		'powershell js javascript ts typescript python py java kotlin swift go rust ruby php c cpp csharp'
+	).split(' ')
+);
+
+/**
+ * Make text from a model or transcription server inert before it is previewed or saved. The
+ * people and documents behind a meeting can steer that text, and Obsidian would load its images
+ * (leaking whatever is in the URL), render its HTML and let other plugins run its code.
+ *
+ * A space is enough to stop each of these. It is added inside code too: telling code from text
+ * exactly as Obsidian does is hard, and getting it wrong would let something through.
+ */
+export function sanitizeGenerated(text: string): string {
+	return (
+		text
+			// Images and embeds: ![alt](url), ![alt][ref], ![[file]]
+			.replace(/!(?=\[)/g, '! ')
+			// HTML and <% template %> tags, but not <https://...> links
+			.replace(/<(?=[a-z/!?%])(?!(?:https?:\/\/|mailto:)[^\s<>]*>)/gi, '< ')
+			.replace(/(`{3,}|~{3,})([^\S\n]*)([^\s`~]+)/g, (all: string, fence: string, gap: string, lang: string) =>
+				PLAIN_CODE_LANGUAGES.has(lang.toLowerCase()) ? all : `${fence}${gap}text`
+			)
+			// Dataview's inline queries: `= ...` and `$= ...`
+			.replace(/(`\s*)(?=\$?=)/g, '$1\\')
+	);
+}
+
+/** The embed that plays `path` in a note, or null: Obsidian can't embed a path with `#` in any form. */
+export function audioEmbed(path: string): string | null {
+	if (path.includes('#')) return null;
+	if (!path.includes('|')) return `![[${path}]]`;
+	// A wikilink would read what follows `|` as a display size.
+	return `![](${encodeURI(path).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'))})`;
 }
 
 /** Build a multipart/form-data body for requestUrl (which has no FormData support). */
@@ -351,8 +459,10 @@ export function buildMultipart(
 	for (const [key, value] of Object.entries(fields)) {
 		push(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`);
 	}
+	// Escaped as browsers do, or a quote in the name would end it early.
+	const filename = file.filename.replace(/["\r\n]/g, (c) => (c === '"' ? '%22' : c === '\r' ? '%0D' : '%0A'));
 	push(
-		`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${file.filename}"\r\n` +
+		`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${filename}"\r\n` +
 			`Content-Type: ${file.type}\r\n\r\n`
 	);
 	chunks.push(new Uint8Array(file.data));

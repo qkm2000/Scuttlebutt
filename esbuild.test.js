@@ -15,6 +15,9 @@ if (entryPoints.length === 0) {
   process.exit(1);
 }
 
+// A renamed or removed test must not keep running from an old bundle.
+fs.rmSync('.test-out', { recursive: true, force: true });
+
 esbuild
   .build({
     entryPoints,
@@ -25,5 +28,7 @@ esbuild
     outdir: '.test-out',
     outExtension: { '.js': '.mjs' },
     logLevel: 'warning',
+    // The real `obsidian` package is types only, so the plugin is tested against a stub.
+    alias: { obsidian: path.resolve(testDir, 'stubs/obsidian.ts') },
   })
   .catch(() => process.exit(1));

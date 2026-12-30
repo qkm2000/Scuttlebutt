@@ -21,16 +21,17 @@ record | import  →  transcribe  →  summarize (+ title + tags)  →  review i
 - **Record** microphone audio (optionally mixing in system audio) right from the sidebar, with a live timer, an in-sidebar audio player, and a status-bar indicator so you can keep working.
 - **Import** an existing audio clip from your vault or upload one from disk.
 - **Transcribe** via any OpenAI-compatible speech endpoint (vLLM Whisper, `whisper.cpp` server, etc.). Re-transcribe from the Transcript tab any time.
-- **Summarize** via any OpenAI-compatible chat endpoint. Uses anarlog's summary format (h1 sections, 3+ concrete bullets, decisions & action items).
+- **Summarize** via any OpenAI-compatible chat endpoint. Follows anarlog's style: a short overview, then `##` sections of concrete bullets with decisions and action items.
 - **Context files** — pick any vault notes (agenda, prior meetings) to steer the summary.
 - **Review** everything in the sidebar: edit the summary, transcript, memo, title, and tags before saving.
-- **Save** a single note: frontmatter (`title`, `date`, `tags`, `participants`, `audio`), the summary, and the transcript/memo tucked into collapsible callouts.
+- **Save** a single note: properties (`date created`, `tags`, `participants`), the audio player, the summary, and the transcript/memo tucked into collapsible callouts.
+- **Recover** - a recording and its text are kept on this device until the note is saved, so a crash or quit does not lose the meeting. Run **Recover unsaved recordings** from the command palette at any time.
 
 ## Elegant, anarlog-style output
 
 - **Title** — the LLM proposes a super-concise topic title (no punctuation clutter).
 - **Tags** — 3–5 specific tags, reusing your existing vault tags where relevant and falling back to a sensible default vocabulary (`Product`, `Engineering`, `Research`, `Design`, …).
-- **File name** — `YYYY-MM-DD — Topic Title.md`, so notes sort chronologically and read cleanly.
+- **File name** — `YYYY-MM-DD - Topic Title.md` by default (the template is a setting), so notes sort chronologically and read cleanly.
 
 ## Install (from source)
 
@@ -44,7 +45,7 @@ Then enable it in **Settings → Community plugins → Scuttlebutt**, and click 
 
 ## Configure
 
-Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure it blanks out.
+Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure the error is shown and your saved model is kept.
 
 - **Transcription** — your Whisper/vLLM server, e.g. `http://localhost:8000/v1`
 - **Summary** — your LLM/vLLM server, e.g. `http://localhost:8001/v1`
@@ -54,11 +55,21 @@ Other options: input device (see below), spoken/summary language, auto-summarize
 ## Development
 
 ```bash
-npm run build     # bundle the plugin to ./main.js
-npm test          # run the unit tests (Node's built-in test runner)
+npm run build     # typecheck and bundle the plugin to ./main.js
+npm test          # run the tests (Node's built-in test runner)
+npm run typecheck # src, then the tests (tsconfig.test.json)
+npm run lint
 ```
 
-The pure logic (file naming, tag/transcript parsing, multipart encoding, …) lives in `src/utils.ts` and is covered by `tests/utils.test.ts`. Obsidian- and DOM-dependent code lives in `src/main.ts`.
+The pure logic lives in three modules:
+
+- `src/utils.ts` - file naming, tag and transcript parsing, multipart encoding and the like.
+- `src/webm.ts` - writes the length into a finished WebM recording, which `MediaRecorder` leaves out.
+- `src/session-guard.ts` - decides whether replacing the current meeting would lose work.
+
+`src/recovery.ts` keeps a copy of each recording in IndexedDB until its note is saved. Obsidian- and DOM-dependent code lives mainly in `src/main.ts` (lifecycle, commands and the current session), `src/capture.ts`, `src/pipeline.ts`, `src/note-writer.ts`, `src/recovery-flow.ts`, `src/settings-store.ts`, `src/view.ts`, `src/recorder.ts` and `src/settings-tab.ts`.
+
+The tests include plugin-level ones that run the shipped plugin, sidebar and recorder against a stub of the Obsidian API (`tests/stubs/obsidian.ts`) and a fake microphone, vault and AI server (`tests/harness.ts`). The two recovery stores share one contract test, using `fake-indexeddb`. They do not replace a check in real Obsidian.
 
 ### Releasing
 
@@ -71,19 +82,24 @@ Releases are built and published by GitHub Actions (`.github/workflows/release.y
    git tag 1.0.5 && git push origin 1.0.5
    ```
 
-CI verifies the tag matches `manifest.json`, runs the tests, builds, attests the assets, and publishes the release with `main.js`, `manifest.json`, and `styles.css` attached individually.
+CI verifies the tag matches `manifest.json`, runs the checks and builds in a job without write access. A second job attests the assets and publishes the release with `main.js`, `manifest.json`, and `styles.css` attached individually.
 
 ## Notes on system audio
 
-Scuttlebutt runs as an Obsidian plugin (JavaScript in Electron), so it's limited to the browser's `getUserMedia` / `getDisplayMedia` APIs. On macOS those **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), create an Aggregate Device that includes it, and select that device under **Settings → Capture → Input device**. When "Capture system audio" yields no track, Scuttlebutt tells you and continues with the microphone.
+Scuttlebutt runs as an Obsidian plugin (JavaScript in Electron), so it's limited to the browser's `getUserMedia` / `getDisplayMedia` APIs. On macOS those **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), send your Mac's sound to it (a Multi-Output Device lets you keep hearing it), and pick it under **Settings → Capture → System audio device**. Leave **Input device** on your microphone: Scuttlebutt mixes the two, and only the microphone goes through echo cancellation and noise suppression. When system audio can't be captured, Scuttlebutt tells you and continues with the microphone.
 
 ## Data & privacy
 
 Scuttlebutt keeps your data on your machine and your own servers. Specifically:
 
 - It **lists file names in your vault** only to power two pickers: "Pick an audio clip" (audio files) and "Add a context note" (markdown files). This listing stays local — nothing is uploaded unless you explicitly pick a file.
-- It sends **audio** to the transcription (Whisper/vLLM) server you configure, and the **transcript plus any context notes you choose** to the summarization server you configure.
-- Nothing else leaves your machine. There is no telemetry, and there are no third-party services beyond the servers you point it at.
+- It sends **audio** to the transcription (Whisper/vLLM) server you configure.
+- It sends the summarization server you configure what it needs to write the summary, title and tags: the **transcript, your memo, the participants, and the path and text of any context notes you choose**.
+- To reuse your tags, it also sends that server **up to 100 of the tag names in your vault**. With **tag suggestions** turned off this only happens when you press the button that regenerates the tags.
+- Once a day it asks **GitHub** whether a newer release exists. No vault or meeting data is sent. Turn it off under **Settings → General → Notify me about updates**.
+- Until a meeting's note is saved, its **recording and text are also kept on this device** (in Obsidian's local app storage, not in your vault, so they are not synced) so that it can be recovered after a crash or quit. Recordings you never restore or delete stay there.
+- **Generated text is made inert** before it is shown or saved, so a summary can't load images from the web or run code in your vault.
+- Nothing else leaves your machine. There is no telemetry, and there are no other third-party services beyond the servers you point it at.
 
 Release assets (`main.js`, `manifest.json`, `styles.css`) are built in GitHub Actions with [build provenance attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds), so you can cryptographically verify they were built from this repository:
 
@@ -94,7 +110,7 @@ gh attestation verify main.js --repo qkm2000/Scuttlebutt
 ## Notes
 
 - The UI is styled entirely with Obsidian's own theme variables, so it adapts to any light/dark theme.
-- Requests go through Obsidian's `requestUrl`, which avoids browser CORS restrictions when calling local servers.
+- Requests use the browser's `fetch`, so they can be cancelled and streamed. If a server doesn't allow that (no CORS headers), they go through Obsidian's `requestUrl` instead.
 - Desktop only (recording uses the microphone).
 
 ## License
