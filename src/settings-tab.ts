@@ -27,6 +27,7 @@ import {
 } from './utils';
 import { testEndpoint } from './ai';
 import type ScuttlebuttPlugin from './main';
+import { arrowTarget } from './view';
 
 interface EndpointOpts {
 	endpointKey: 'sttEndpoint' | 'llmEndpoint';
@@ -89,7 +90,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		host.empty();
 		host.addClass('mh-settings-host');
 		const root = host.createDiv({ cls: 'mh-settings' });
-		const tabBar = root.createDiv({ cls: 'mh-settings-tabs' });
+		const tabBar = root.createDiv({ cls: 'mh-settings-tabs', attr: { role: 'tablist', 'aria-label': 'Settings' } });
 		const body = root.createDiv({ cls: 'mh-settings-body' });
 
 		const tabs: { id: SettingsTab; label: string; build: (el: HTMLElement) => void }[] = [
@@ -101,17 +102,36 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		];
 
 		const handles = new Map<SettingsTab, TabHandle>();
-		for (const tab of tabs) {
+		tabs.forEach((tab, i) => {
 			const btn = tabBar.createEl('button', {
 				cls: 'mh-settings-tab',
 				text: tab.label,
-				attr: { type: 'button' },
+				attr: {
+					type: 'button',
+					role: 'tab',
+					id: `mh-settings-tab-${tab.id}`,
+					'aria-controls': `mh-settings-panel-${tab.id}`,
+				},
 			});
-			const panel = body.createDiv({ cls: 'mh-settings-panel' });
+			const panel = body.createDiv({
+				cls: 'mh-settings-panel',
+				attr: {
+					role: 'tabpanel',
+					id: `mh-settings-panel-${tab.id}`,
+					'aria-labelledby': `mh-settings-tab-${tab.id}`,
+				},
+			});
 			tab.build(panel);
 			handles.set(tab.id, { btn, panel });
-			btn.addEventListener('click', () => this.selectTab(tab.id, handles));
-		}
+			btn.onclick = () => this.selectTab(tab.id, handles);
+			btn.onkeydown = (e: KeyboardEvent) => {
+				const next = arrowTarget(e.key, i, tabs.length);
+				if (next === null) return;
+				e.preventDefault();
+				this.selectTab(tabs[next].id, handles);
+				handles.get(tabs[next].id)?.btn.focus();
+			};
+		});
 		if (!tabs.some((t) => t.id === this.activeTab)) this.activeTab = 'general';
 		this.selectTab(this.activeTab, handles);
 	}
@@ -121,6 +141,8 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		handles.forEach(({ btn, panel }, pid) => {
 			const active = pid === id;
 			btn.toggleClass('is-active', active);
+			btn.setAttr('aria-selected', String(active));
+			btn.setAttr('tabindex', active ? '0' : '-1');
 			panel.toggleClass('mh-hidden', !active);
 		});
 	}
@@ -233,13 +255,16 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 			t.inputEl.min = String(min);
 			if (opts?.step) t.inputEl.step = String(opts.step);
 			// Guard against corrupt values: only persist a finite number at/above the floor.
+			// An empty box is mid-edit, not zero.
 			t.setValue(String(get())).onChange(async (v) => {
 				const n = Number(v);
-				if (Number.isFinite(n) && n >= min) {
+				if (v.trim() !== '' && Number.isFinite(n) && n >= min) {
 					set(Math.floor(n));
 					await this.plugin.saveSettings();
 				}
 			});
+			// Never leave the box showing something that is not the saved value.
+			t.inputEl.onblur = () => void t.setValue(String(get()));
 		});
 		if (opts?.resetTo !== undefined) {
 			const resetTo = opts.resetTo;
@@ -659,9 +684,11 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 				t.inputEl.type = 'number';
 				t.inputEl.min = '0';
 				t.inputEl.step = '5';
+				t.inputEl.onblur = () => void t.setValue(String(settings[timeoutKey]));
+				// An empty box is mid-edit, not 0, which would mean waiting forever.
 				t.setValue(String(settings[timeoutKey])).onChange(async (v) => {
 					const n = Number(v);
-					if (Number.isFinite(n) && n >= 0) {
+					if (v.trim() !== '' && Number.isFinite(n) && n >= 0) {
 						settings[timeoutKey] = Math.floor(n);
 						await this.plugin.saveSettings();
 						updateTimeoutWarn();
@@ -875,12 +902,14 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 			const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
 			probe.getTracks().forEach((t) => t.stop());
 		} catch {
+			// Without permission the list comes back blank, and would replace the saved one.
 			new Notice('Microphone permission is needed to list input devices.');
+			return;
 		}
 		try {
 			const devices = await navigator.mediaDevices.enumerateDevices();
 			this.audioInputs = devices
-				.filter((d) => d.kind === 'audioinput')
+				.filter((d) => d.kind === 'audioinput' && d.deviceId)
 				.map((d) => ({ deviceId: d.deviceId, label: d.label }));
 			// Cache the list so the pickers show the saved selection after a reload.
 			this.plugin.settings.audioDevices = this.audioInputs;
