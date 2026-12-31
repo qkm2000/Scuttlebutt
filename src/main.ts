@@ -11,7 +11,7 @@
  * Local-first. Everything runs against endpoints you configure. No cloud, no accounts.
  */
 
-import { Notice, Plugin, TFile, requestUrl } from 'obsidian';
+import { Notice, Plugin, TFile, TFolder, requestUrl } from 'obsidian';
 import { errorMessage, isNewerVersion, isRecord, str } from './utils';
 import {
 	MeetingSession,
@@ -20,6 +20,7 @@ import {
 	ScuttlebuttSettings,
 	SessionStatus,
 	VIEW_TYPE_SCUTTLEBUTT,
+	Warning,
 } from './types';
 import { MeetingRecorder } from './recorder';
 import { canSave, hasUnsavedWork } from './session-guard';
@@ -27,7 +28,7 @@ import { IndexedDbRecoveryStore, RecoveryJournal, RecoveryStore, StoredRecording
 import { ConfirmModal } from './modals';
 import type { AIService } from './ai';
 import { Capture } from './capture';
-import { NoteWriter } from './note-writer';
+import { NoteWriter, SaveTarget } from './note-writer';
 import { Pipeline } from './pipeline';
 import { RECOVER_COMMAND, RecoveryFlow } from './recovery-flow';
 import { SettingsStore } from './settings-store';
@@ -85,6 +86,17 @@ export default class ScuttlebuttPlugin extends Plugin {
 		});
 		this.registerInterval(window.setInterval(() => this.recoveryFlow.saveDraft(), DRAFT_MS));
 		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.followRename(oldPath, file.path)));
+		this.registerEvent(
+			this.app.workspace.on('file-menu', (menu, file) => {
+				if (!(file instanceof TFolder) || this.isCapturing()) return;
+				menu.addItem((item) =>
+					item
+						.setTitle('Record meeting in this folder')
+						.setIcon('mic')
+						.onClick(() => void this.startRecording(file.path))
+				);
+			})
+		);
 
 		this.registerView(VIEW_TYPE_SCUTTLEBUTT, (leaf) => new ScuttlebuttView(leaf, this));
 		this.addRibbonIcon('mic', 'Scuttlebutt', () => this.activateView());
@@ -119,6 +131,15 @@ export default class ScuttlebuttPlugin extends Plugin {
 			checkCallback: (checking) => {
 				const can = canSave(this.session) && !this.isBusy();
 				if (can && !checking) this.requestSaveNote();
+				return can;
+			},
+		});
+		this.addCommand({
+			id: 'add-to-note',
+			name: 'Add meeting to an existing note',
+			checkCallback: (checking) => {
+				const can = canSave(this.session) && !this.isBusy() && !this.isCapturing();
+				if (can && !checking) this.requestAddToNote();
 				return can;
 			},
 		});
@@ -303,6 +324,7 @@ export default class ScuttlebuttPlugin extends Plugin {
 		if (s.savedNotePath) s.savedNotePath = follow(s.savedNotePath);
 		if (s.savedAudioPath) s.savedAudioPath = follow(s.savedAudioPath);
 		if (s.audioSourcePath) s.audioSourcePath = follow(s.audioSourcePath);
+		if (s.noteFolder) s.noteFolder = follow(s.noteFolder);
 		s.contextFiles = s.contextFiles.map(follow);
 		if (changed) this.refreshViews();
 	}
@@ -341,6 +363,22 @@ export default class ScuttlebuttPlugin extends Plugin {
 	setProgress(s: MeetingSession, label: string, pct: number): void {
 		s.progressLabel = label;
 		s.progressPct = pct;
+	}
+
+	/** Tell the user now, and keep it in the sidebar, where a repeat is counted instead of added. */
+	warn(s: MeetingSession, step: Warning['step'], text: string): void {
+		if (this.unloaded) return;
+		const known = s.warnings.find((w) => w.text === text);
+		if (known) known.count++;
+		else s.warnings.push({ step, text, count: 1 });
+		if (this.session === s || step === 'record') new Notice(text, 10000);
+		if (this.session === s) this.refreshViews();
+	}
+
+	/** Drop a warning that turned out not to matter. */
+	unwarn(s: MeetingSession, text: string): void {
+		s.warnings = s.warnings.filter((w) => w.text !== text);
+		if (this.session === s) this.refreshViews();
 	}
 
 	clearProgressIfIdle(s: MeetingSession): void {
@@ -427,8 +465,8 @@ export default class ScuttlebuttPlugin extends Plugin {
 		return this.capture.toggleRecording();
 	}
 
-	startRecording(): Promise<void> {
-		return this.capture.startRecording();
+	startRecording(noteFolder: string | null = null): Promise<void> {
+		return this.capture.startRecording(noteFolder);
 	}
 
 	stopRecording(): Promise<void> {
@@ -543,10 +581,14 @@ export default class ScuttlebuttPlugin extends Plugin {
 	// ---- saving ----------------------------------------------------------
 
 	requestSaveNote(): void {
-		this.noteWriter.requestSaveNote();
+		void this.noteWriter.requestSaveNote();
 	}
 
-	saveNote(mode: 'new' | 'replace' = 'new'): Promise<void> {
-		return this.noteWriter.saveNote(mode);
+	requestAddToNote(): void {
+		this.noteWriter.requestAddToNote();
+	}
+
+	saveNote(target: SaveTarget = 'new'): Promise<void> {
+		return this.noteWriter.saveNote(target);
 	}
 }

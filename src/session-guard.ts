@@ -20,6 +20,8 @@ export function sessionText(s: SessionText, summary = s.summary): SessionText {
 		generatedSummary: s.generatedSummary,
 		generatedTranscript: s.generatedTranscript,
 		generatedHeading: s.generatedHeading,
+		// Missing on recordings stored by an earlier version.
+		noteFolder: s.noteFolder ?? null,
 	};
 }
 
@@ -59,11 +61,12 @@ export function hasContent(s: MeetingSession): boolean {
 }
 
 /**
- * True when discarding `s` would destroy something that exists nowhere else. Status is
+ * True when `s` holds a meeting that is not in a note yet. An imported clip counts from the
+ * start, so that whether the user is asked does not depend on how far its run got. Status is
  * deliberately ignored: a failed run or save leaves work just as unsaved.
  */
 export function hasUnsavedWork(s: MeetingSession): boolean {
 	const typed = s.summary || s.transcript || s.memo || s.title || s.tags.length || s.participants.length;
-	if (!typed && !hasRecordedAudio(s)) return false;
+	if (!typed && !s.audioData) return false;
 	return s.savedNotePath === null || s.savedFingerprint !== contentFingerprint(s);
 }

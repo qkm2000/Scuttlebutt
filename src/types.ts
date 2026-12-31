@@ -176,6 +176,13 @@ export type RunOption = 'diarize' | 'stream' | 'reasoningEffort';
 
 export type ReviewTab = 'summary' | 'transcript' | 'memo';
 
+/** Something that went less than perfectly. `step` is what it happened in: a new run clears its own. */
+export interface Warning {
+	step: 'record' | 'transcribe' | 'summarize';
+	text: string;
+	count: number;
+}
+
 export interface MeetingSession {
 	status: SessionStatus;
 	audioData: ArrayBuffer | null;
@@ -199,12 +206,15 @@ export interface MeetingSession {
 	segmentStartedAt: number | null; // start of the current active segment; null while paused / not recording
 	elapsedMs: number;
 	error: string | null;
+	warnings: Warning[]; // shown in the sidebar until dismissed
 	activeTab: ReviewTab;
 	previewSummary: boolean;
 	progressLabel: string;
 	progressPct: number;
 	savedNotePath: string | null;
 	savedFingerprint: string | null; // content as last written to a note; see session-guard.ts
+	addedSection: string | null; // when added to an existing note: the text that was added to it
+	noteFolder: string | null; // folder picked for this meeting's note; null follows the setting
 	audioRecorded: boolean; // audio was recorded here, so no source file exists elsewhere
 	recoveryId: string | null; // crash-recovery copy still held for this audio
 	startedAt: number | null; // when this audio was recorded; null for imports
@@ -228,6 +238,7 @@ export type SessionText = Pick<
 	| 'generatedSummary'
 	| 'generatedTranscript'
 	| 'generatedHeading'
+	| 'noteFolder'
 >;
 
 export function newSession(
@@ -258,12 +269,15 @@ export function newSession(
 		segmentStartedAt: null,
 		elapsedMs: 0,
 		error: null,
+		warnings: [],
 		activeTab: 'summary',
 		previewSummary: false,
 		progressLabel: '',
 		progressPct: 0,
 		savedNotePath: null,
 		savedFingerprint: null,
+		addedSection: null,
+		noteFolder: null,
 		audioRecorded: false,
 		recoveryId: null,
 		startedAt: null,

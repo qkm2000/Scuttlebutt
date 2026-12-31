@@ -1,6 +1,6 @@
 import { Component, ItemView, MarkdownRenderer, Notice, WorkspaceLeaf, setIcon } from 'obsidian';
 import { formatDuration, normalizeTag, recordedMs, ReasoningLevel } from './utils';
-import { AUDIO_EXTENSIONS, MeetingSession, ReviewTab, VIEW_TYPE_SCUTTLEBUTT } from './types';
+import { AUDIO_EXTENSIONS, MeetingSession, ReviewTab, VIEW_TYPE_SCUTTLEBUTT, Warning } from './types';
 import { FileSuggestModal } from './modals';
 import { canSave, hasContent } from './session-guard';
 import type ScuttlebuttPlugin from './main';
@@ -27,11 +27,13 @@ export class ScuttlebuttView extends ItemView {
 	private audioEl: HTMLAudioElement | null = null;
 	// Focusable elements of the last render by name, to find the same one in the next.
 	private readonly fields = new Map<string, HTMLElement>();
+	private warningsOpen = false;
 	private renderedSession: MeetingSession | null = null;
 	private rendering = false;
 	// Where the next render should put focus, when not where it was.
 	private focusNext: string | null = null;
 	private chipCommits: (() => void)[] = [];
+	private addBtn: HTMLButtonElement | null = null;
 	private saveBtn: HTMLButtonElement | null = null;
 	// Owns the children of the rendered Markdown, so they go when it does.
 	private preview: Component | null = null;
@@ -149,6 +151,7 @@ export class ScuttlebuttView extends ItemView {
 		const root = this.contentEl;
 		// Nothing typed, selected or scrolled may follow from one meeting into another.
 		const before = this.renderedSession === s ? this.snapshot() : null;
+		if (this.renderedSession !== s) this.warningsOpen = false;
 		this.renderedSession = s;
 
 		// Removing the focused field fires blur, which must not count as leaving it.
@@ -163,6 +166,7 @@ export class ScuttlebuttView extends ItemView {
 		this.progressEl = null;
 		this.runOptionEls = null;
 		this.saveBtn = null;
+		this.addBtn = null;
 		this.chipCommits = [];
 		this.fields.clear();
 		root.addClass('mh-root');
@@ -175,6 +179,7 @@ export class ScuttlebuttView extends ItemView {
 		}
 
 		this.renderHeader(root);
+		this.renderWarnings(root);
 		this.renderCapture(root);
 
 		if (hasContent(s) || s.status !== 'idle') {
@@ -277,6 +282,45 @@ export class ScuttlebuttView extends ItemView {
 		const pill = header.createDiv({ cls: ['mh-pill', `mh-pill-${this.statusTone()}`] });
 		pill.createSpan('mh-pill-dot');
 		pill.createSpan({ text: this.statusLabel() });
+	}
+
+	/** One warning in full, or a line that opens the list of several. */
+	private renderWarnings(root: HTMLElement): void {
+		const warnings = this.s.warnings;
+		if (warnings.length === 0) return;
+		const box = root.createDiv('mh-warnings');
+		setIcon(box.createSpan('mh-warnings-icon'), 'alert-triangle');
+		const body = box.createDiv('mh-warnings-body');
+		const describe = (w: Warning) => (w.count > 1 ? `${w.text} (×${w.count})` : w.text);
+		if (warnings.length === 1) {
+			body.createDiv({ text: describe(warnings[0]) });
+		} else {
+			const toggle = this.keep(
+				'warnings',
+				body.createEl('button', {
+					cls: 'mh-warnings-toggle',
+					text: `${warnings.length} warnings`,
+					attr: { 'aria-expanded': String(this.warningsOpen) },
+				})
+			);
+			toggle.onclick = () => {
+				this.warningsOpen = !this.warningsOpen;
+				this.render();
+			};
+			if (this.warningsOpen) {
+				const list = this.keep('warnings-list', body.createEl('ul', { cls: 'mh-warnings-list' }));
+				for (const w of warnings) list.createEl('li', { text: describe(w) });
+			}
+		}
+		const dismiss = box.createEl('button', {
+			cls: 'mh-warnings-dismiss',
+			text: '×',
+			attr: { 'aria-label': 'Dismiss warnings' },
+		});
+		dismiss.onclick = () => {
+			this.s.warnings = [];
+			this.render();
+		};
 	}
 
 	private statusTone(): string {
@@ -877,14 +921,23 @@ export class ScuttlebuttView extends ItemView {
 
 	private renderActions(root: HTMLElement): void {
 		const s = this.s;
+		if (s.noteFolder !== null && !s.savedNotePath) {
+			root.createDiv({ cls: 'mh-hint', text: `Saves to folder: ${s.noteFolder}` });
+		}
 		const actions = root.createDiv('mh-actions');
 
 		const save = this.keep('save', actions.createEl('button', { cls: 'mh-primary-btn' }));
 		setIcon(save.createSpan(), 'save');
 		save.createSpan({ text: s.savedNotePath ? 'Saved ✓  Save again' : 'Save note' });
 		this.saveBtn = save;
-		this.updateSaveButton();
 		save.onclick = () => this.plugin.requestSaveNote();
+
+		const add = this.keep('add', actions.createEl('button', { cls: 'mh-ghost-btn' }));
+		setIcon(add.createSpan(), 'file-plus');
+		add.createSpan({ text: 'Add to note…' });
+		this.addBtn = add;
+		add.onclick = () => this.plugin.requestAddToNote();
+		this.updateSaveButton();
 
 		const reset = this.keep('new', actions.createEl('button', { cls: 'mh-ghost-btn mh-reset' }));
 		setIcon(reset.createSpan(), 'rotate-ccw');
@@ -902,7 +955,9 @@ export class ScuttlebuttView extends ItemView {
 
 	/** Typing can make a meeting worth saving, or not, without a render. */
 	private updateSaveButton(): void {
-		if (this.saveBtn) this.saveBtn.disabled = !canSave(this.s) || this.plugin.isBusy();
+		const disabled = !canSave(this.s) || this.plugin.isBusy();
+		if (this.saveBtn) this.saveBtn.disabled = disabled;
+		if (this.addBtn) this.addBtn.disabled = disabled;
 	}
 
 	private renderProgress(root: HTMLElement): void {
@@ -923,6 +978,11 @@ export class ScuttlebuttView extends ItemView {
 			row.createDiv({ cls: 'mh-progress-label', text: s.progressLabel });
 			if (s.status === 'transcribing' || s.status === 'summarizing') {
 				const cancel = this.keep('cancel', row.createEl('button', { cls: 'mh-cancel-btn', text: 'Cancel' }));
+				// On press, not only on click: a run that moves on in between re-renders the button,
+				// and the browser then drops the click. Click still covers the keyboard.
+				cancel.onpointerdown = (e: PointerEvent) => {
+					if (e.button === 0) this.plugin.cancelActive();
+				};
 				cancel.onclick = () => this.plugin.cancelActive();
 			}
 		}

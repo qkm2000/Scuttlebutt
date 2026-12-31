@@ -4,6 +4,62 @@ All notable changes to Scuttlebutt are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - Unreleased
+
+Long meetings, better WhisperX support, and warnings that don't disappear. The speaker
+labels, model list, typed model names, default tags setting, Windows system audio and the
+ideas for the warnings and long meetings come from
+[@spades1404](https://github.com/spades1404) in
+[#6](https://github.com/qkm2000/Scuttlebutt/pull/6). Recording into a folder and adding to
+an existing note are ideas from [@hofster](https://github.com/hofster)'s
+[fork](https://github.com/hofster/Scuttlebutt).
+
+Planned for 1.5.0: several recordings in one meeting, also an idea from that fork.
+
+### Added
+
+- Right-click a folder and choose "Record meeting in this folder" to have the note saved
+  there. The audio still goes to your audio folder.
+- "Add to note…" puts a meeting at the end of a note you already have. What is in the note
+  stays as it is. Saving again updates only the meeting's own section, and if you have edited
+  that section by hand, it is left alone and you are asked what to do.
+
+- Meetings that are too long for the summary model are now summarized in parts, which are
+  then combined. This only happens when the server says the text is too long. Context notes
+  are shortened or left out first, and you are told what was cut. If a part fails, the run
+  stops, so a summary never has an unnoticed gap.
+- Warnings stay in the sidebar until you dismiss them or start a new meeting. Several are
+  folded into one line, and repeats are counted.
+- A warning when system audio has been silent since the recording started, so you find out
+  during the call and not after it.
+- On Windows, "Capture system audio" records the computer's sound with no extra software.
+  macOS still needs a loopback device such as BlackHole.
+- A model name can be typed as well as picked, for servers that don't list their models.
+  "Test" keeps a name you typed and tells you when the server doesn't list it.
+- "Test" can read the model list of a
+  [WhisperX API server](https://github.com/Nyralei/whisperx-api-server), and selects the
+  server's default model when you have not chosen one.
+- A "Default tags" setting: the tags suggested when none in your vault fit.
+
+### Changed
+
+- When a system audio device is picked, "Capture system audio" is only used if that device
+  can't be opened, so the same sound is not recorded twice.
+
+### Fixed
+
+- Speaker labels from a WhisperX API server are shown. They were dropped, with a notice
+  that the server had returned none.
+- You are told when a title or tags could not be generated.
+- You are now always asked before an unsaved meeting is replaced. An imported clip that was
+  not transcribed, because the run failed or was cancelled, used to be replaced silently.
+- Questions about discarding or replacing something start on "Cancel", so pressing Enter
+  twice no longer discards a meeting.
+- "Cancel" could be missed if a run moved on to its next step at the same moment, and the
+  result then appeared anyway.
+- Cancelling while a finished summary is being named and tagged now says that the summary
+  was kept.
+
 ## [1.3.0] - Lifeline (2026-12-30)
 
 A big safety and bugfix release. The goal: Scuttlebutt should never lose a meeting,

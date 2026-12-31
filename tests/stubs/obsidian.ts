@@ -1,7 +1,6 @@
 // Just enough of the Obsidian API to run the plugin under Node.
 
 export const notices: string[] = [];
-export const noticeDurations: (number | undefined)[] = [];
 export const modals: Modal[] = [];
 export const http: { handler: (opts: unknown) => Promise<unknown> } = {
 	handler: async () => {
@@ -27,6 +26,7 @@ export class FakeEl {
 	attrs: Record<string, string> = {};
 	style: Record<string, string> = {};
 	onclick: (() => void) | null = null;
+	onpointerdown: ((e: { button: number }) => void) | null = null;
 	createEl(tag: string, opts?: ElOptions): FakeEl {
 		const el = new FakeEl();
 		const o = typeof opts === 'string' ? { cls: opts } : (opts ?? {});
@@ -143,10 +143,10 @@ export class FakeEl {
 	prepend(): void {}
 }
 
+export const Platform = { isWin: false, isMacOS: true };
 export class Notice {
-	constructor(message: unknown, duration?: number) {
+	constructor(message: unknown) {
 		notices.push(String(message));
-		noticeDurations.push(duration);
 	}
 }
 
@@ -169,7 +169,8 @@ export class Modal {
 
 export class FuzzySuggestModal<T> extends Modal {
 	setPlaceholder(_text: string): void {}
-	protected items?: T[];
+	declare getItems: () => T[];
+	declare onChooseItem: (item: T) => void;
 }
 
 export interface Command {
@@ -228,6 +229,14 @@ export class TFile {
 	path = '';
 	name = '';
 	extension = '';
+	stat = { mtime: 0 };
+}
+export class TFolder {
+	path = '';
+}
+export class MarkdownView {
+	file: TFile | null = null;
+	async save(): Promise<void> {}
 }
 export const MarkdownRenderer = { render: async () => {} };
 export function setIcon(): void {}

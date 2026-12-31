@@ -2,6 +2,7 @@ import { Notice, TFile } from 'obsidian';
 import { errorMessage, mergeTags, sanitizeGenerated, structureSummary } from './utils';
 import type { MeetingSession } from './types';
 import { HttpError, ThinkingOnlyError } from './ai';
+import type { Fit } from './long-summary';
 import { ConfirmModal } from './modals';
 import type ScuttlebuttPlugin from './main';
 
@@ -123,6 +124,7 @@ export class Pipeline {
 			return false;
 		}
 		s.error = null;
+		s.warnings = s.warnings.filter((w) => w.step !== 'transcribe');
 		this.plugin.setStatus(s, 'transcribing');
 		this.plugin.setProgress(s, 'Transcribing audio…', 30);
 		this.plugin.refreshViews();
@@ -141,7 +143,7 @@ export class Pipeline {
 				if (controller.signal.aborted || this.plugin.session !== s || !wantSpeakers) throw diarErr;
 				if (!(diarErr instanceof HttpError) || !RETRY_WITHOUT_SPEAKERS.has(diarErr.status)) throw diarErr;
 				fellBack = true;
-				new Notice('Speaker identification failed — transcribing without speaker labels.');
+				this.plugin.warn(s, 'transcribe', 'Speaker identification failed. Transcribed without speaker labels.');
 				this.plugin.setProgress(s, 'Retrying without speaker identification…', 30);
 				this.plugin.refreshViews();
 				result = await this.plugin.ai.transcribe(s.audioData, name, s.audioMime, false, controller.signal);
@@ -183,7 +185,7 @@ export class Pipeline {
 		// transcript doesn't look like the feature is broken. (Skip if we already fell
 		// back above, which explained the flat result.)
 		if (wantSpeakers && !fellBack && !result.hasSpeakers) {
-			new Notice('This endpoint returned no speaker labels — saved as a flat transcript. It may not support speaker identification.');
+			this.plugin.warn(s, 'transcribe', 'The server returned no speaker labels. It may not support speaker identification.');
 		}
 		return true;
 	}
@@ -315,12 +317,14 @@ export class Pipeline {
 		const hadTags = s.tags.length > 0;
 		let truncated = false;
 		let endedEarly = false;
+		let fit: Fit | null = null;
 		this.replacing.set(s, previousSummary);
 		const restorePrevious = () => {
 			s.summary = previousSummary;
 			s.reasoning = previousReasoning;
 		};
 		s.error = null;
+		s.warnings = s.warnings.filter((w) => w.step !== 'summarize');
 		s.summary = '';
 		s.reasoning = '';
 		this.plugin.setStatus(s, 'summarizing');
@@ -346,6 +350,11 @@ export class Pipeline {
 					{
 						signal: controller.signal,
 						reasoning: s.reasoningEffort,
+						onPart: (index, total) => {
+							if (this.plugin.unloaded || this.plugin.session !== s || controller.signal.aborted) return;
+							this.plugin.setProgress(s, `Summarizing part ${index} of ${total}…`, 60 + Math.round((20 * index) / total));
+							this.plugin.refreshViews();
+						},
 						onDelta: s.stream
 							? (answer, reasoning) => {
 									if (this.plugin.session !== s) return;
@@ -362,6 +371,7 @@ export class Pipeline {
 				s.reasoning = result.reasoning;
 				truncated = !!result.truncated;
 				endedEarly = !!result.endedEarly;
+				fit = result;
 			} catch (err) {
 				restorePrevious();
 				if (this.plugin.unloaded || this.plugin.session !== s) return;
@@ -381,17 +391,19 @@ export class Pipeline {
 			if (this.plugin.unloaded || this.plugin.session !== s) return;
 			// The new summary is complete, so it is the one to keep from here on.
 			this.replacing.delete(s);
-			// Stays until clicked: the end of the meeting may be missing from the summary.
+			if (fit) this.warnAboutFit(s, fit);
 			if (truncated) {
-				new Notice(
-					'The summary was cut off at the length limit. You can raise the summary length limit in settings, then regenerate.',
-					0
+				this.plugin.warn(
+					s,
+					'summarize',
+					'The summary was cut off at the length limit. You can raise the summary length limit in settings, then regenerate.'
 				);
 			}
 			if (endedEarly) {
-				new Notice(
-					'The connection closed before the summary was finished, so its end may be missing. Regenerate it to try again.',
-					0
+				this.plugin.warn(
+					s,
+					'summarize',
+					'The connection closed before the summary was finished, so its end may be missing. Regenerate it to try again.'
 				);
 			}
 
@@ -407,7 +419,10 @@ export class Pipeline {
 					// One typed while we were waiting wins.
 					if (!s.title.trim()) s.title = title;
 				} catch (err) {
-					if (!controller.signal.aborted) console.warn('Scuttlebutt: title generation failed', err);
+					if (!controller.signal.aborted) {
+						console.warn('Scuttlebutt: title generation failed', err);
+						if (this.plugin.session === s) this.plugin.warn(s, 'summarize', 'No title could be generated.');
+					}
 				}
 			}
 			if (this.plugin.session === s && !controller.signal.aborted && this.plugin.settings.generateTags && !hadTags) {
@@ -415,7 +430,10 @@ export class Pipeline {
 					const tags = await this.plugin.ai.generateTags(s.title, basis, this.getVaultTags(), controller.signal, s.reasoningEffort);
 					s.tags = mergeTags(s.tags, tags.map(sanitizeGenerated));
 				} catch (err) {
-					if (!controller.signal.aborted) console.warn('Scuttlebutt: tag generation failed', err);
+					if (!controller.signal.aborted) {
+						console.warn('Scuttlebutt: tag generation failed', err);
+						if (this.plugin.session === s) this.plugin.warn(s, 'summarize', 'No tags could be generated.');
+					}
 				}
 			}
 			if (this.plugin.unloaded || this.plugin.session !== s) return;
@@ -428,7 +446,7 @@ export class Pipeline {
 			this.plugin.recoveryFlow.saveDraft(s);
 
 			if (controller.signal.aborted) {
-				this.finishCancelled(s);
+				this.finishCancelled(s, 'The summary was already finished, so it was kept.');
 				return;
 			}
 			this.plugin.setStatus(s, 'ready');
@@ -441,6 +459,22 @@ export class Pipeline {
 		}
 	}
 
+	/** Say what was cut for a meeting that was too long for the model. */
+	private warnAboutFit(s: MeetingSession, fit: Fit): void {
+		if (fit.parts > 0) {
+			this.plugin.warn(
+				s,
+				'summarize',
+				`The transcript was too long for the model, so it was summarized in ${fit.parts} parts. Small details may be missing.`
+			);
+		}
+		if (fit.docs === 'shortened') {
+			this.plugin.warn(s, 'summarize', 'Only the start of the longer context notes was used, to fit the model.');
+		} else if (fit.docs === 'none') {
+			this.plugin.warn(s, 'summarize', 'The context notes were left out, to fit the model.');
+		}
+	}
+
 	/** Abort the in-flight transcription/summary request, if any. */
 	cancelActive(): void {
 		if (!this.activeController) return;
@@ -450,13 +484,13 @@ export class Pipeline {
 	}
 
 	/** Reset the UI to a usable state after the user cancels, keeping any existing work. */
-	private finishCancelled(s: MeetingSession): void {
+	private finishCancelled(s: MeetingSession, message = 'Cancelled.'): void {
 		if (this.plugin.unloaded || this.plugin.session !== s) return;
 		s.error = null;
 		this.plugin.setStatus(s, s.summary ? 'ready' : s.audioData ? 'recorded' : 'idle');
 		this.plugin.setProgress(s, '', 0);
 		this.plugin.refreshViews();
-		new Notice('Cancelled.');
+		new Notice(message);
 	}
 
 	private async readContextDocs(s: MeetingSession): Promise<{ path: string; content: string }[]> {
@@ -467,10 +501,10 @@ export class Pipeline {
 				try {
 					docs.push({ path, content: await this.plugin.app.vault.cachedRead(file) });
 				} catch {
-					if (this.plugin.session === s) new Notice(`Could not read context file: ${path}`);
+					if (this.plugin.session === s) this.plugin.warn(s, 'summarize', `Could not read context file: ${path}`);
 				}
 			} else if (this.plugin.session === s) {
-				new Notice(`Context file missing, skipped: ${path}`);
+				this.plugin.warn(s, 'summarize', `Context file missing, skipped: ${path}`);
 			}
 		}
 		return docs;

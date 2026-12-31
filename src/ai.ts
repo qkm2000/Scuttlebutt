@@ -18,6 +18,7 @@ import {
 	todayStamp,
 	truncate,
 } from './utils';
+import { ContextDoc, ContextLengthError, Fit, summarizeToFit } from './long-summary';
 import { ModelOption, ScuttlebuttSettings } from './types';
 
 const TEST_TIMEOUT = 10_000;
@@ -75,6 +76,18 @@ class StreamRefused extends Error {}
  */
 const RETRY_WITHOUT_STREAMING = new Set([400, 405, 406, 415, 422, 501]);
 
+/** Servers word this their own way, and a rate limit can read much the same. */
+const TOO_LONG =
+	/context[ _-]?(length|window|size)|maximum context|max_model_len|\b(prompt|input|request|message)s?( is| are)? too (long|large)|too many (input |prompt )?tokens|exceeds?\b.{0,60}\b(context|token limit)/i;
+const RATE_LIMIT = /rate.?limit|quota|\bper (second|minute|hour|day)\b/i;
+
+/** True if the server refused the request for holding more text than the model can read. */
+function isTooLong(text: string, status?: number): boolean {
+	if (RATE_LIMIT.test(text)) return false;
+	if (status === 413) return true;
+	return (status === undefined || status === 400 || status === 422 || status === 500) && TOO_LONG.test(text);
+}
+
 /** The reply held thinking but no answer. Carries the thinking so it can still be shown. */
 export class ThinkingOnlyError extends Error {
 	constructor(
@@ -100,6 +113,25 @@ interface Reply {
 	truncated: boolean;
 	endedEarly?: boolean;
 }
+
+interface Summary {
+	summary: string;
+	reasoning: string;
+	truncated?: boolean;
+	endedEarly?: boolean;
+}
+
+interface SummaryOptions {
+	signal?: AbortSignal;
+	reasoning?: ReasoningLevel;
+	/** When given, stream the summary and call this as tokens arrive. */
+	onDelta?: (answer: string, reasoning: string) => void;
+	/** Called as each part of a transcript that is too long to send whole is started. */
+	onPart?: (index: number, total: number) => void;
+}
+
+/** Room for the notes on one part. Enough for detail, short enough that they all fit together. */
+const PART_MAX_TOKENS = 1024;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Request'): Promise<T> {
 	if (!ms || ms <= 0) return promise;
@@ -157,42 +189,63 @@ export interface TestResult {
 	models: ModelOption[];
 }
 
+/**
+ * The models in a reply: `{data: [{id}]}` (OpenAI), `{models: [...]}` (WhisperX API server) or a
+ * bare list, of records or plain names. A default the server names comes first.
+ */
+function parseModels(data: unknown): ModelOption[] {
+	const rec = isRecord(data) ? data : {};
+	const list = [data, rec.data, rec.models].find((l): l is unknown[] => Array.isArray(l)) ?? [];
+	const ids = list.map((m) => (typeof m === 'string' ? m : isRecord(m) ? str(m.id) || str(m.name) : ''));
+	if (typeof rec.default === 'string') ids.unshift(rec.default);
+	return [...new Set(ids)].filter(Boolean).map((id) => ({ id, name: id }));
+}
+
+/** Where a server may list its models: the OpenAI route, then the WhisperX API server's own. */
+function modelRoutes(endpoint: string): string[] {
+	const root = /^(.*)\/v1\/*$/.exec(endpoint.trim())?.[1];
+	const own = root ? [joinUrl(root, 'models/catalog'), joinUrl(root, 'models/list')] : [];
+	return [joinUrl(endpoint, 'models'), ...own];
+}
+
 export async function testEndpoint(endpoint: string, apiKey: string): Promise<TestResult> {
 	if (!endpoint || !endpoint.trim()) {
 		return { ok: false, message: 'No endpoint URL set', models: [] };
 	}
+	// Without these a cached reply can report success or failure for an old URL or key.
+	const headers: Record<string, string> = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
+	if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+	const fail = (message: string): TestResult => ({ ok: false, message, models: [] });
+	let missing: TestResult | null = null;
 	try {
-		// Without these a cached reply can report success or failure for an old URL or key.
-		const headers: Record<string, string> = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
-		if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
-		const resp = await withTimeout(
-			requestUrl({ url: joinUrl(endpoint, 'models'), method: 'GET', headers, throw: false }),
-			TEST_TIMEOUT,
-			'Test'
-		);
-		if (resp.status < 200 || resp.status >= 300) {
-			return { ok: false, message: `HTTP ${resp.status}: ${truncate(resp.text, 120)}`, models: [] };
+		for (const url of modelRoutes(endpoint)) {
+			const resp = await withTimeout(
+				requestUrl({ url, method: 'GET', headers, throw: false }),
+				TEST_TIMEOUT,
+				'Test'
+			);
+			// Only a missing route is worth trying elsewhere. The first one is the one to report.
+			if (resp.status === 404 || resp.status === 405) {
+				missing ??= fail(`HTTP ${resp.status}: ${truncate(resp.text, 120)}`);
+				continue;
+			}
+			if (resp.status < 200 || resp.status >= 300) {
+				return missing ?? fail(`HTTP ${resp.status}: ${truncate(resp.text, 120)}`);
+			}
+			let data: unknown;
+			try {
+				data = resp.json;
+			} catch {
+				return missing ?? fail('Endpoint replied but not with JSON — check the URL ends in /v1');
+			}
+			const list = parseModels(data);
+			if (list.length === 0) return fail('Connected, but the server listed no models. You can type the name in.');
+			return { ok: true, message: `${list.length} model${list.length === 1 ? '' : 's'} available`, models: list };
 		}
-		let data: unknown;
-		try {
-			data = resp.json;
-		} catch {
-			return { ok: false, message: 'Endpoint replied but not with JSON — check the URL ends in /v1', models: [] };
-		}
-		const rawList = isRecord(data) && Array.isArray(data.data) ? (data.data as unknown[]) : [];
-		const list: ModelOption[] = rawList
-			.map((m) => {
-				const id = isRecord(m) ? str(m.id) : '';
-				return { id, name: id };
-			})
-			.filter((m) => m.id);
-		if (list.length === 0) {
-			return { ok: false, message: 'Connected, but the server listed no models', models: [] };
-		}
-		return { ok: true, message: `${list.length} model${list.length === 1 ? '' : 's'} available`, models: list };
 	} catch (err) {
-		return { ok: false, message: errorMessage(err), models: [] };
+		return missing ?? fail(errorMessage(err));
 	}
+	return missing ?? fail('The server has no model list');
 }
 
 export class AIService {
@@ -203,7 +256,7 @@ export class AIService {
 			throw new Error('Transcription endpoint is not set. Open Settings → Scuttlebutt.');
 		}
 		if (!this.settings.sttModel) {
-			throw new Error('No transcription model selected. Test the endpoint in Settings and pick a model.');
+			throw new Error('No transcription model selected. Test the endpoint in Settings and pick a model, or type its name.');
 		}
 	}
 
@@ -212,7 +265,7 @@ export class AIService {
 			throw new Error('Summary endpoint is not set. Open Settings → Scuttlebutt.');
 		}
 		if (!this.settings.llmModel) {
-			throw new Error('No summary model selected. Test the endpoint in Settings and pick a model.');
+			throw new Error('No summary model selected. Test the endpoint in Settings and pick a model, or type its name.');
 		}
 	}
 
@@ -359,9 +412,12 @@ export class AIService {
 			);
 		let resp = await send(env.params);
 		// Strict servers reject the non-standard reasoning params: try once without them.
-		if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) resp = await send({});
+		if (rejectsParams(resp.status) && Object.keys(env.params).length > 0 && !isTooLong(resp.text, resp.status)) {
+			resp = await send({});
+		}
 		if (resp.status < 200 || resp.status >= 300) {
-			throw new Error(`LLM request failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`);
+			const message = `LLM request failed (HTTP ${resp.status}): ${truncate(resp.text, 200)}`;
+			throw isTooLong(resp.text, resp.status) ? new ContextLengthError(message) : new Error(message);
 		}
 		let data: unknown;
 		try {
@@ -463,7 +519,8 @@ export class AIService {
 			if (errorEvent || (isRecord(json) && (json.error || json.object === 'error'))) {
 				const error = isRecord(json) && isRecord(json.error) ? json.error : json;
 				const message = isRecord(error) ? str(error.message) : '';
-				throw new ServerError(`LLM request failed: ${truncate(message || data, 200)}`);
+				const text = `LLM request failed: ${truncate(message || data, 200)}`;
+				throw isTooLong(message || data) ? new ContextLengthError(text) : new ServerError(text);
 			}
 			const choice = firstChoice(json);
 			if (choice) choiceSeen = true;
@@ -486,15 +543,17 @@ export class AIService {
 			// window.fetch (not Obsidian's requestUrl) because requestUrl can neither stream
 			// an SSE response nor be aborted mid-flight; both are essential here.
 			let resp = await send(env.params);
+			let errText = resp.ok ? '' : await resp.text().catch(() => '');
 			// Strict servers reject the non-standard reasoning params: try once without them.
-			if (rejectsParams(resp.status) && Object.keys(env.params).length > 0) {
+			if (rejectsParams(resp.status) && Object.keys(env.params).length > 0 && !isTooLong(errText, resp.status)) {
 				onParamsRejected?.();
 				scope.arm();
 				resp = await send({});
+				errText = resp.ok ? '' : await resp.text().catch(() => '');
 			}
 			if (!resp.ok) {
-				const errText = await resp.text().catch(() => '');
 				const message = `LLM request failed (HTTP ${resp.status}): ${truncate(errText, 200)}`;
+				if (isTooLong(errText, resp.status)) throw new ContextLengthError(message);
 				throw RETRY_WITHOUT_STREAMING.has(resp.status) ? new StreamRefused(message) : new ServerError(message);
 			}
 			if (!resp.body) throw new Error('Streaming not supported by this response.');
@@ -547,37 +606,52 @@ export class AIService {
 			transcript: string;
 			memo: string;
 			participants: string;
-			contextDocs: { path: string; content: string }[];
+			contextDocs: ContextDoc[];
 			/** When the meeting happened. Defaults to now. */
 			date?: Date;
 		},
-		opts: {
-			signal?: AbortSignal;
-			reasoning?: ReasoningLevel;
-			/** When given, stream the summary and call this as tokens arrive. */
-			onDelta?: (answer: string, reasoning: string) => void;
-		} = {}
-	): Promise<{ summary: string; reasoning: string; truncated?: boolean; endedEarly?: boolean }> {
-		const system = this.settings.summaryPrompt.replace(/\{\{\s*language\s*\}\}/g, this.settings.language || 'English');
-		const parts: string[] = [];
-		parts.push('# Context');
-		parts.push(`Current date: ${todayStamp(input.date ?? new Date())}`);
-		if (input.participants.trim()) parts.push(`Participants: ${input.participants.trim()}`);
+		opts: SummaryOptions = {}
+	): Promise<Summary & Fit> {
+		const language = this.settings.language || 'English';
+		const system = this.settings.summaryPrompt.replace(/\{\{\s*language\s*\}\}/g, language);
+		const about = ['# Context', `Current date: ${todayStamp(input.date ?? new Date())}`];
+		if (input.participants.trim()) about.push(`Participants: ${input.participants.trim()}`);
+		let cutOff = false;
 
-		if (input.contextDocs.length > 0) {
-			parts.push('\n# Reference Notes');
-			for (const doc of input.contextDocs) {
-				parts.push(`\n## ${doc.path}\n${doc.content.trim()}`);
-			}
-		}
-		if (input.memo.trim()) {
-			parts.push('\n# Meeting Notes (Memo)');
-			parts.push(input.memo.trim());
-		}
-		parts.push('\n# Transcript');
-		parts.push(input.transcript.trim() || '(empty)');
-		const user = parts.join('\n');
+		const result = await summarizeToFit(input.transcript.trim(), {
+			docs: input.contextDocs,
+			write: (text, docs, fromNotes) => {
+				const parts = [...about];
+				if (docs.length > 0) {
+					parts.push('\n# Reference Notes');
+					for (const doc of docs) parts.push(`\n## ${doc.path}\n${doc.content.trim()}`);
+				}
+				if (input.memo.trim()) parts.push('\n# Meeting Notes (Memo)', input.memo.trim());
+				parts.push(fromNotes ? '\n# Transcript (as notes on each part, in order)' : '\n# Transcript', text || '(empty)');
+				return this.complete(system, parts.join('\n'), this.settings.summaryMaxTokens, opts);
+			},
+			takeNotes: async (part, index, total) => {
+				opts.onPart?.(index, total);
+				const notes = await this.complete(
+					`You take notes on one part of a longer meeting, in ${language}. They will be used to write the summary of the whole meeting.\n\n` +
+						'- List every topic, decision, action item (with who and when), open question and important figure as short bullet points.\n' +
+						'- Use only what is in this part. Do not add a title, an introduction or a conclusion.',
+					`${about.join('\n')}\n\n# Part ${index} of ${total}\n${part}`,
+					PART_MAX_TOKENS,
+					// Streamed when the summary is, so that a slow model is not cut off by the timeout.
+					{ ...opts, onDelta: opts.onDelta && (() => {}) }
+				);
+				if (!notes.summary.trim()) throw new Error(`The model returned nothing for part ${index} of ${total}.`);
+				if (notes.endedEarly) throw new Error(`The connection closed during part ${index} of ${total}.`);
+				cutOff ||= !!notes.truncated;
+				return notes.summary;
+			},
+		});
+		return { ...result, truncated: result.truncated || cutOff };
+	}
 
+	/** One reply to `user`, streamed if `opts.onDelta` is given and the server can. */
+	private async complete(system: string, user: string, maxTokens: number, opts: SummaryOptions): Promise<Summary> {
 		let reply: Reply | null = null;
 		let paramsRejected = false;
 		if (opts.onDelta) {
@@ -585,7 +659,7 @@ export class AIService {
 				reply = await this.chatStream(
 					system,
 					user,
-					this.settings.summaryMaxTokens,
+					maxTokens,
 					0.3,
 					opts.onDelta,
 					opts.signal,
@@ -598,6 +672,7 @@ export class AIService {
 				// one-shot request.
 				if ((err instanceof Error && err.name === 'AbortError') || opts.signal?.aborted) throw err;
 				// The timeout test must not read a refusal's body, which is the server's wording.
+				if (err instanceof ContextLengthError) throw err;
 				if (!(err instanceof StreamRefused) && (err instanceof ServerError || /timed out/i.test(errorMessage(err)))) {
 					throw err;
 				}
@@ -608,7 +683,7 @@ export class AIService {
 			const raw = await this.chatRaw(
 				system,
 				user,
-				this.settings.summaryMaxTokens,
+				maxTokens,
 				0.3,
 				opts.signal,
 				opts.reasoning,
@@ -662,7 +737,7 @@ export class AIService {
 			`You are an intelligent tagging assistant. Suggest 3–5 concise, specific tags for a meeting note.\n\n` +
 			`## How to choose (in this order)\n` +
 			`1. FIRST review the user's existing vault tags (listed in the prompt). Reuse any that genuinely fit the content, and return them EXACTLY as written — same spelling and case.\n` +
-			`2. Only for aspects no existing tag covers, consider these defaults: [${defaults}].\n` +
+			`2. Only for aspects no existing tag covers, consider these defaults: [${defaults || 'none'}].\n` +
 			`3. Only invent a brand-new tag when neither an existing tag nor a default fits.\n\n` +
 			`## Rules\n` +
 			`- Return 3 to 5 tags total.\n` +

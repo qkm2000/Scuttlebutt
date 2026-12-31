@@ -25,6 +25,7 @@ record | import  →  transcribe  →  summarize (+ title + tags)  →  review i
 - **Context files** — pick any vault notes (agenda, prior meetings) to steer the summary.
 - **Review** everything in the sidebar: edit the summary, transcript, memo, title, and tags before saving.
 - **Save** a single note: properties (`date created`, `tags`, `participants`), the audio player, the summary, and the transcript/memo tucked into collapsible callouts.
+- **Save where you want** - right-click a folder and choose **Record meeting in this folder**, or use **Add to note…** to put the meeting at the end of a note you already have. The rest of that note is not changed.
 - **Recover** - a recording and its text are kept on this device until the note is saved, so a crash or quit does not lose the meeting. Run **Recover unsaved recordings** from the command palette at any time.
 
 ## Elegant, anarlog-style output
@@ -45,7 +46,9 @@ Then enable it in **Settings → Community plugins → Scuttlebutt**, and click 
 
 ## Configure
 
-Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure the error is shown and your saved model is kept.
+Open **Settings → Scuttlebutt**. There are two endpoints; each has a **URL**, **API key**, **Test**, and **Model** dropdown. Click **Test** to validate the endpoint and load its model list — on success the dropdown fills in, on failure the error is shown and your saved model is kept. If the server doesn't list its models, type the name.
+
+For speaker labels, use a transcription server that supports diarization, such as [whisperx-api-server](https://github.com/Nyralei/whisperx-api-server), and turn on **Identify speakers**.
 
 - **Transcription** — your Whisper/vLLM server, e.g. `http://localhost:8000/v1`
 - **Summary** — your LLM/vLLM server, e.g. `http://localhost:8001/v1`
@@ -86,13 +89,15 @@ CI verifies the tag matches `manifest.json`, runs the checks and builds in a job
 
 ## Notes on system audio
 
-Scuttlebutt runs as an Obsidian plugin (JavaScript in Electron), so it's limited to the browser's `getUserMedia` / `getDisplayMedia` APIs. On macOS those **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), send your Mac's sound to it (a Multi-Output Device lets you keep hearing it), and pick it under **Settings → Capture → System audio device**. Leave **Input device** on your microphone: Scuttlebutt mixes the two, and only the microphone goes through echo cancellation and noise suppression. When system audio can't be captured, Scuttlebutt tells you and continues with the microphone.
+On **Windows**, turn on **Settings → Capture → Capture system audio** to record the computer's sound with no extra software. This has not been tried on every version of Obsidian; if nothing is heard for 45 seconds, Scuttlebutt warns you.
+
+On **macOS**, plugins **cannot** capture system audio the way a native app (like anarlog, which uses Core Audio process taps) can. To record the other side of a call on macOS, install a loopback device such as [BlackHole](https://existential.audio/blackhole/), send your Mac's sound to it (a Multi-Output Device lets you keep hearing it), and pick it under **Settings → Capture → System audio device**. Leave **Input device** on your microphone: Scuttlebutt mixes the two, and only the microphone goes through echo cancellation and noise suppression. When system audio can't be captured, Scuttlebutt tells you and continues with the microphone.
 
 ## Data & privacy
 
 Scuttlebutt keeps your data on your machine and your own servers. Specifically:
 
-- It **lists file names in your vault** only to power two pickers: "Pick an audio clip" (audio files) and "Add a context note" (markdown files). This listing stays local — nothing is uploaded unless you explicitly pick a file.
+- It **lists file names in your vault** only to power three pickers: "Pick an audio clip" (audio files), "Add a context note" and "Add to note…" (markdown files). This listing stays local — nothing is uploaded unless you explicitly pick a file.
 - It sends **audio** to the transcription (Whisper/vLLM) server you configure.
 - It sends the summarization server you configure what it needs to write the summary, title and tags: the **transcript, your memo, the participants, and the path and text of any context notes you choose**.
 - To reuse your tags, it also sends that server **up to 100 of the tag names in your vault**. With **tag suggestions** turned off this only happens when you press the button that regenerates the tags.

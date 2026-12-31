@@ -4,6 +4,10 @@ import { FakeEl } from './obsidian';
 export class FakeControl {
 	inputEl = Object.assign(new FakeEl(), { type: '', min: '', step: '', rows: 0 });
 	selectEl = new FakeEl();
+	options: string[] = [];
+	disabled = false;
+	/** What a click on a button does. */
+	press: () => unknown = () => {};
 	private changed: (v: string) => unknown = () => {};
 	setPlaceholder(): this {
 		return this;
@@ -21,13 +25,15 @@ export class FakeControl {
 		this.inputEl.value = value;
 		await this.changed(value);
 	}
-	addOption(): this {
+	addOption(value: string): this {
+		this.options.push(value);
 		return this;
 	}
 	addOptions(): this {
 		return this;
 	}
-	setDisabled(): this {
+	setDisabled(disabled: boolean): this {
+		this.disabled = disabled;
 		return this;
 	}
 	setButtonText(): this {
@@ -42,7 +48,8 @@ export class FakeControl {
 	setTooltip(): this {
 		return this;
 	}
-	onClick(): this {
+	onClick(fn: () => unknown): this {
+		this.press = fn;
 		return this;
 	}
 }
@@ -55,6 +62,8 @@ export class Setting {
 	controlEl: FakeEl;
 	name = '';
 	text: FakeControl | null = null;
+	dropdown: FakeControl | null = null;
+	button: FakeControl | null = null;
 	constructor(parent: unknown) {
 		this.settingEl = (parent as FakeEl).createDiv();
 		this.descEl = this.settingEl.createDiv();
@@ -85,10 +94,10 @@ export class Setting {
 		return this.add(cb);
 	}
 	addDropdown(cb: (c: FakeControl) => unknown): this {
-		return this.add(cb);
+		return this.add((c) => cb((this.dropdown = c)));
 	}
 	addButton(cb: (c: FakeControl) => unknown): this {
-		return this.add(cb);
+		return this.add((c) => cb((this.button = c)));
 	}
 	addExtraButton(cb: (c: FakeControl) => unknown): this {
 		return this.add(cb);

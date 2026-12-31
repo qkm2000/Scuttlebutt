@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { disk, FakeRecorder, media, openView, record, reviewed, settle, setup, textarea } from './harness';
+import { click, disk, FakeRecorder, media, openView, record, reviewed, settle, setup, textarea } from './harness';
 import { FakeEl, notices } from './stubs/obsidian';
 import { ScuttlebuttSettingTab } from '../src/settings-tab';
 
@@ -23,7 +23,9 @@ test('changed settings reach the next recording unless chosen in the sidebar', a
 
 	env.plugin.cancelActive();
 	await settle();
-	await env.plugin.requestNewSession();
+	const reset = env.plugin.requestNewSession();
+	click('Discard');
+	await reset;
 	s = env.plugin.session;
 	assert.equal(s.stream, true);
 });

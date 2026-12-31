@@ -290,11 +290,18 @@ function segmentHasSpeaker(seg: unknown): boolean {
 	return isRecord(seg) && !!seg.speaker;
 }
 
+/** The segments of a reply. The WhisperX API server nests them: `{segments: {segments: [...]}}`. */
+function segmentList(data: JsonRecord): unknown[] | null {
+	if (Array.isArray(data.segments)) return data.segments as unknown[];
+	const nested = isRecord(data.segments) ? data.segments.segments : null;
+	return Array.isArray(nested) ? (nested as unknown[]) : null;
+}
+
 /** True if a transcription response body carries any per-segment speaker labels. */
 export function responseHasSpeakers(rawText: string): boolean {
 	try {
 		const data: unknown = JSON.parse(rawText);
-		return isRecord(data) && Array.isArray(data.segments) && data.segments.some(segmentHasSpeaker);
+		return isRecord(data) && !!segmentList(data)?.some(segmentHasSpeaker);
 	} catch {
 		return false;
 	}
@@ -314,7 +321,7 @@ export function parseTranscriptResponse(rawText: string): string {
 	}
 	if (typeof data === 'string') return data.trim();
 	if (!isRecord(data)) return rawText.trim();
-	const segments = Array.isArray(data.segments) ? data.segments : null;
+	const segments = segmentList(data);
 	// Speaker-labeled segments (diarization) take priority — otherwise we'd flatten
 	// the transcript and lose the "who said what" the diarizer worked to produce.
 	const turns = segments && segments.some(segmentHasSpeaker) ? formatDiarizedSegments(segments) : '';
@@ -331,6 +338,35 @@ export function parseTranscriptResponse(rawText: string): string {
 	// Blank everywhere is a real answer (silence), not a reason to return the raw JSON.
 	if (fields.length > 0) return '';
 	throw new Error(`The transcription endpoint returned no text: ${truncate(rawText.trim(), 200)}`);
+}
+
+/**
+ * Split text into pieces of about `size` characters, at the end of a line if there is one in the
+ * second half of the piece, else of a sentence, else of a word. A piece that starts in the middle
+ * of a speaker's turn repeats who is speaking.
+ */
+export function splitText(text: string, size: number): string[] {
+	const pieces: string[] = [];
+	let rest = text.trim();
+	while (rest.length > size) {
+		const head = rest.slice(0, size);
+		const ends = [
+			head.lastIndexOf('\n'),
+			(/^[\s\S]*(?:[.!?](?=\s)|[。！？])/.exec(head)?.[0].length ?? 0),
+			head.lastIndexOf(' '),
+		];
+		let at = ends.find((end) => end > size / 2) ?? size;
+		// Never cut an emoji or a rare character in two.
+		if (/[\uD800-\uDBFF]/.test(rest[at - 1])) at--;
+		const piece = rest.slice(0, at);
+		const midLine = rest[at] !== '\n';
+		const speaker = midLine ? /^([^\n:]{1,40}: )/.exec(piece.slice(piece.lastIndexOf('\n') + 1))?.[1] : undefined;
+		pieces.push(piece.trim());
+		rest = rest.slice(at).trim();
+		if (speaker && rest && speaker.length < size / 4) rest = speaker + rest;
+	}
+	if (rest) pieces.push(rest);
+	return pieces;
 }
 
 /** Pull `results.channels[0].alternatives[0].transcript` (Deepgram-style) if present. */

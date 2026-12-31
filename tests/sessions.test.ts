@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { click, Deferred, disk, FakeRecorder, media, record, reviewed, settle, setup, text } from './harness';
 import { newSession } from '../src/types';
-import { modals, notices } from './stubs/obsidian';
+import { fakeDocument, modals, notices } from './stubs/obsidian';
 
 test('the hotkey during transcription leaves the run alone', async () => {
 	const env = await setup();
@@ -103,15 +103,22 @@ test('an unreadable import loses nothing and asks nothing', async () => {
 	assert.equal(modals.length, 0);
 });
 
-test('an imported clip with nothing else is replaced without asking', async () => {
-	const env = await setup();
-	env.plugin.settings.autoSummarize = false;
-	await env.plugin.importFromDisk(disk('a.mp3'));
-	env.ai.transcriptions[0].reject(new Error('offline'));
-	await settle();
-	await env.plugin.importFromDisk(disk('b.mp3'));
-	assert.equal(env.plugin.session.audioName, 'b.mp3');
-	assert.equal(modals.length, 0);
+test('an imported clip is asked about however far its run got', async () => {
+	for (const end of ['failed', 'cancelled'] as const) {
+		const env = await setup();
+		await env.plugin.importFromDisk(disk('a.mp3'));
+		if (end === 'failed') env.ai.transcriptions[0].reject(new Error('offline'));
+		else env.plugin.cancelActive();
+		await settle();
+		const importing = env.plugin.importFromDisk(disk('b.mp3'));
+		await settle();
+		assert.match(modals[0].contentEl.allText(), /not been saved/, end);
+		assert.equal(env.plugin.session.audioName, 'a.mp3');
+		assert.equal(fakeDocument.activeElement?.text, 'Cancel');
+		click('Discard');
+		await importing;
+		assert.equal(env.plugin.session.audioName, 'b.mp3');
+	}
 });
 
 test('recording from "error" with a transcript asks first', async () => {
@@ -222,6 +229,7 @@ test('cancelling while naming keeps the new, structured summary', async () => {
 	assert.match(s.summary, /new overview/);
 	assert.equal(s.status, 'ready');
 	assert.deepEqual(s.tags, []);
+	assert.ok(notices.some((n) => /already finished.*kept/.test(n)));
 });
 
 test('a blank or cancelled re-transcription keeps the transcript', async () => {

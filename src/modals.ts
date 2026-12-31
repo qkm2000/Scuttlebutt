@@ -2,6 +2,7 @@ import { App, FuzzySuggestModal, Modal, TFile } from 'obsidian';
 
 export class ConfirmModal extends Modal {
 	private confirmed = false;
+	private cancelBtn: HTMLButtonElement | null = null;
 
 	constructor(
 		app: App,
@@ -12,6 +13,12 @@ export class ConfirmModal extends Modal {
 		private onDismiss?: () => void
 	) {
 		super(app);
+	}
+
+	/** Obsidian focuses the first button on opening, so a second Enter would discard unread. */
+	open(): void {
+		super.open();
+		this.cancelBtn?.focus();
 	}
 
 	onOpen(): void {
@@ -25,6 +32,7 @@ export class ConfirmModal extends Modal {
 		};
 		const cancel = row.createEl('button', { text: 'Cancel' });
 		cancel.onclick = () => this.close();
+		this.cancelBtn = cancel;
 	}
 
 	onClose(): void {
@@ -71,20 +79,21 @@ export class RecoveryModal extends Modal {
 export class SaveChoiceModal extends Modal {
 	constructor(
 		app: App,
-		private existingPath: string,
-		private onReplace: () => void,
+		private message: string,
+		private primaryLabel: string,
+		private onPrimary: () => void,
 		private onNew: () => void
 	) {
 		super(app);
 	}
 
 	onOpen(): void {
-		this.contentEl.createEl('p', { text: `A note already exists at "${this.existingPath}".` });
+		this.contentEl.createEl('p', { text: this.message });
 		const row = this.contentEl.createDiv({ cls: 'modal-button-container' });
-		const replace = row.createEl('button', { cls: 'mod-cta', text: 'Replace' });
-		replace.onclick = () => {
+		const primary = row.createEl('button', { cls: 'mod-cta', text: this.primaryLabel });
+		primary.onclick = () => {
 			this.close();
-			this.onReplace();
+			this.onPrimary();
 		};
 		const asNew = row.createEl('button', { text: 'New file' });
 		asNew.onclick = () => {

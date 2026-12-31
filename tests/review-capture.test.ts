@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { click, Deferred, FakeRecorder, media, MemoryStore, openView, record, reviewed, settle, setup, text, type Env } from './harness';
-import { FakeEl, modals, noticeDurations, notices } from './stubs/obsidian';
+import { FakeEl, modals, notices } from './stubs/obsidian';
 import { MeetingRecorder } from '../src/recorder';
 import { RecoveryJournal } from '../src/recovery';
 import { newSession } from '../src/types';
@@ -25,7 +25,7 @@ const texts = (over: Record<string, unknown> = {}) => {
 			contextFiles: s.contextFiles,
 			generatedSummary: null,
 			generatedTranscript: null,
-			generatedHeading: null,
+			generatedHeading: null, noteFolder: null,
 		},
 		over
 	);
@@ -386,9 +386,8 @@ test('a connection that closed early is announced and stays on screen', async ()
 	await settle();
 	env.ai.summaries[0].resolve({ summary: 'half', reasoning: '', endedEarly: true });
 	await run;
-	const i = notices.findIndex((n) => /connection closed/.test(n));
-	assert.ok(i >= 0);
-	assert.equal(noticeDurations.slice(-notices.length)[i], 0);
+	assert.ok(notices.some((n) => /connection closed/.test(n)));
+	assert.match(env.plugin.session.warnings[0].text, /connection closed/);
 });
 
 /** A meeting whose recording captured nothing, with a memo typed during it. */

@@ -761,6 +761,7 @@
 
 .mh-actions {
 	display: flex;
+	flex-wrap: wrap;
 	gap: 8px;
 	align-items: center;
 }
@@ -870,6 +871,53 @@
 .mh-error-icon { display: inline-flex; flex: 0 0 auto; margin-top: 1px; }
 .mh-error-icon svg { width: 14px; height: 14px; }
 
+/* what went less than perfectly; collapsed to one line when there are several */
+.mh-warnings {
+	display: flex;
+	align-items: flex-start;
+	gap: 7px;
+	padding: 7px 10px;
+	border-radius: 8px;
+	background: rgba(217, 130, 43, 0.1);
+	border: 1px solid rgba(217, 130, 43, 0.3);
+	color: var(--text-normal);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.45;
+}
+
+.mh-warnings-icon { display: inline-flex; flex: 0 0 auto; margin-top: 2px; color: var(--text-warning); }
+.mh-warnings-icon svg { width: 14px; height: 14px; }
+.mh-warnings-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+.mh-warnings button.mh-warnings-toggle,
+.mh-warnings button.mh-warnings-dismiss {
+	height: auto;
+	padding: 0 2px;
+	border: none;
+	background: transparent;
+	box-shadow: none;
+	color: inherit;
+	font-size: inherit;
+	line-height: inherit;
+}
+
+.mh-warnings button.mh-warnings-toggle { font-weight: var(--font-semibold); }
+.mh-warnings button.mh-warnings-toggle::after { content: ' ▸'; }
+.mh-warnings button.mh-warnings-toggle[aria-expanded='true']::after { content: ' ▾'; }
+.mh-warnings button.mh-warnings-dismiss { flex: 0 0 auto; min-width: 20px; }
+
+.mh-warnings button:focus-visible {
+	outline: 2px solid var(--background-modifier-border-focus);
+	border-radius: 4px;
+}
+
+.mh-warnings-list {
+	margin: 4px 0 2px;
+	padding-inline-start: 16px;
+	max-height: 130px;
+	overflow-y: auto;
+}
+
 /* ---- settings ---------------------------------------------------------- */
 
 .mh-test-status {
@@ -959,6 +1007,11 @@
 	width: 220px;
 	max-width: 100%;
 	text-overflow: ellipsis;
+}
+
+/* the model name box and dropdown stack when there is no room for both */
+.mh-model-setting .setting-item-control {
+	flex-wrap: wrap;
 }
 
 /* collapsible advanced section (e.g. token budgets), collapsed by default */

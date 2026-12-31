@@ -1,4 +1,4 @@
-import { Notice, TFile, normalizePath, parseYaml } from 'obsidian';
+import { MarkdownView, Notice, TFile, normalizePath, parseYaml } from 'obsidian';
 import {
 	applyTemplate,
 	audioEmbed,
@@ -12,10 +12,18 @@ import {
 } from './utils';
 import { DEFAULT_DATE_FORMAT, DEFAULT_FILENAME_TEMPLATE, MeetingSession, mmt } from './types';
 import { canSave, contentFingerprint } from './session-guard';
-import { SaveChoiceModal } from './modals';
+import { FileSuggestModal, SaveChoiceModal } from './modals';
 import type ScuttlebuttPlugin from './main';
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?\r?\n)??---[ \t]*(\r?\n|$)/;
+
+/** A new note, the note saved before, or an existing note to add the meeting to. */
+export type SaveTarget = 'new' | 'replace' | TFile;
+
+const holdsOnce = (text: string, part: string): boolean => {
+	const at = text.indexOf(part);
+	return at >= 0 && at === text.lastIndexOf(part);
+};
 
 /** Writes a reviewed session into the vault: the note, its audio and its folders. */
 export class NoteWriter {
@@ -23,27 +31,73 @@ export class NoteWriter {
 
 	// ---- saving ----------------------------------------------------------
 
-	/** Save as the user asked for it: offers Replace or New when the saved note still exists. */
-	requestSaveNote(): void {
+	/** Save as the user asked for it: when the saved note still exists, asks what to do with it. */
+	async requestSaveNote(): Promise<void> {
 		const s = this.plugin.session;
-		const previous = s.savedNotePath;
-		if (!previous || !this.plugin.app.vault.getAbstractFileByPath(previous)) {
-			void this.saveNote('new');
+		const path = s.savedNotePath;
+		const file = path ? this.plugin.app.vault.getAbstractFileByPath(path) : null;
+		if (!path || !(file instanceof TFile)) {
+			await this.saveNote('new');
 			return;
 		}
-		const save = (mode: 'new' | 'replace') => {
+		let message = `A note already exists at "${path}".`;
+		let label = 'Replace';
+		let target: SaveTarget = 'replace';
+		if (s.addedSection !== null) {
+			let intact: boolean;
+			try {
+				await this.flushEditors(file);
+				intact = holdsOnce(await this.plugin.app.vault.read(file), s.addedSection);
+			} catch (err) {
+				new Notice('Could not read the note: ' + errorMessage(err));
+				return;
+			}
+			message = intact
+				? `This meeting was added to "${path}". Only its own section is updated.`
+				: `This meeting's section in "${path}" was edited or removed, so it won't be changed. Add the meeting to the end again?`;
+			label = intact ? 'Update' : 'Add again';
+			if (!intact) target = file;
+		}
+		const save = (choice: SaveTarget) => {
 			// The answer is about the meeting that was asked about, not a newer one.
-			if (this.plugin.session === s) void this.saveNote(mode);
+			if (this.plugin.session === s) void this.saveNote(choice);
 		};
 		new SaveChoiceModal(
 			this.plugin.app,
-			previous,
-			() => save('replace'),
+			message,
+			label,
+			() => save(target),
 			() => save('new')
 		).open();
 	}
 
-	async saveNote(mode: 'new' | 'replace' = 'new'): Promise<void> {
+	/** Pick a note and add the meeting to the end of it. */
+	requestAddToNote(): void {
+		const { vault, workspace } = this.plugin.app;
+		const s = this.plugin.session;
+		const files = vault.getMarkdownFiles();
+		if (files.length === 0) {
+			new Notice('There are no notes in this vault yet.');
+			return;
+		}
+		// The open note first, then the ones changed last.
+		const open = workspace.getActiveFile();
+		const rank = (f: TFile) => (f === open ? Infinity : f.stat.mtime);
+		files.sort((a, b) => (rank(a) < rank(b) ? 1 : -1));
+		new FileSuggestModal(
+			this.plugin.app,
+			files,
+			(file) => {
+				if (this.plugin.session !== s) return;
+				// Already in that note: adding it again would only repeat it.
+				if (file.path === s.savedNotePath) void this.requestSaveNote();
+				else void this.saveNote(file);
+			},
+			'Add this meeting to the end of…'
+		).open();
+	}
+
+	async saveNote(target: SaveTarget = 'new'): Promise<void> {
 		this.plugin.commitPending();
 		const s = this.plugin.session;
 		if (!canSave(s)) {
@@ -83,9 +137,12 @@ export class NoteWriter {
 				}
 			}
 
-			const replacePath = mode === 'replace' ? s.savedNotePath : null;
-			const { path: notePath, fingerprint } = await this.writeNote(s, replacePath);
+			const toSection = target instanceof TFile || (target === 'replace' && s.addedSection !== null);
+			const { path: notePath, fingerprint, section } = toSection
+				? await this.writeSection(s, target)
+				: await this.writeNote(s, target === 'replace' ? s.savedNotePath : null);
 			s.savedNotePath = notePath;
+			s.addedSection = section;
 			s.savedFingerprint = fingerprint;
 			// The meeting is in the vault now, so the recovery copy has done its job. A session
 			// that never got its audio keeps the copy, unless there is no audio in it.
@@ -98,7 +155,7 @@ export class NoteWriter {
 			this.plugin.setProgress(s, 'Saved ✓', 100);
 			this.plugin.refreshViews();
 			new Notice(
-				'Meeting note saved: ' +
+				(toSection ? 'Meeting added to: ' : 'Meeting note saved: ') +
 					notePath +
 					(savedAnyway
 						? '. "Save audio" is off, but the recording was not transcribed, so its audio was saved too.'
@@ -132,8 +189,8 @@ export class NoteWriter {
 	private async writeNote(
 		s: MeetingSession,
 		replacePath: string | null
-	): Promise<{ path: string; fingerprint: string }> {
-		const folder = await this.ensureFolder(this.plugin.settings.notesFolder);
+	): Promise<{ path: string; fingerprint: string; section: null }> {
+		const folder = await this.ensureFolder(s.noteFolder ?? this.plugin.settings.notesFolder);
 
 		const date = new Date(s.startedAt ?? Date.now());
 		const title = s.title.trim() || 'Meeting';
@@ -159,19 +216,11 @@ export class NoteWriter {
 		const frontmatter = fm.join('\n');
 
 		const parts: string[] = [];
-		// Read here, not earlier: the file may have been renamed while the save was running.
-		const audioPath = s.savedAudioPath ?? s.audioSourcePath;
-		if (audioPath) parts.push(audioEmbed(audioPath) ?? `Audio: \`${audioPath}\``, '');
+		const audio = this.audioLine(s);
+		if (audio) parts.push(audio, '');
 
 		this.syncHeading(s);
-		parts.push(s.summary.trim() || '*No summary generated.*');
-
-		if (this.plugin.settings.includeMemo && s.memo.trim()) {
-			parts.push('', calloutBlock('quote', 'Memo', s.memo.trim(), true));
-		}
-		if (this.plugin.settings.includeTranscript && s.transcript.trim()) {
-			parts.push('', calloutBlock('note', 'Transcript', s.transcript.trim(), true));
-		}
+		parts.push(s.summary.trim() || '*No summary generated.*', ...this.callouts(s));
 		const body = parts.join('\n') + '\n';
 
 		// Taken in the same tick as the content above, so edits made during the write still
@@ -179,10 +228,73 @@ export class NoteWriter {
 		const fingerprint = contentFingerprint(s);
 		if (existing instanceof TFile) {
 			await this.replaceNote(existing, frontmatter, body, { tags, participants });
-			return { path: existing.path, fingerprint };
+			return { path: existing.path, fingerprint, section: null };
 		}
 		const file = await this.plugin.app.vault.create(path, `${frontmatter}\n${body}`);
-		return { path: file.path, fingerprint };
+		return { path: file.path, fingerprint, section: null };
+	}
+
+	/** Add the meeting to the end of an existing note, or update the section added to it before. */
+	private async writeSection(
+		s: MeetingSession,
+		target: SaveTarget
+	): Promise<{ path: string; fingerprint: string; section: string }> {
+		const { vault } = this.plugin.app;
+		const file = target instanceof TFile ? target : vault.getAbstractFileByPath(s.savedNotePath ?? '');
+		if (!(file instanceof TFile)) throw new Error('the note is no longer there. Save again to choose another.');
+		await this.flushEditors(file);
+
+		this.syncHeading(s);
+		const [first, ...rest] = s.summary.trim().split('\n');
+		const headed = /^# /.test(first);
+		// These are properties in a note of its own. Here the properties belong to the note.
+		const date = mmt(new Date(s.startedAt ?? Date.now())).format(this.plugin.settings.dateFormat || DEFAULT_DATE_FORMAT);
+		const details = [`**Date:** ${date}`];
+		if (s.participants.length > 0) details.push(`**Participants:** ${s.participants.join(', ')}`);
+		if (s.tags.length > 0) details.push(s.tags.map((t) => `#${t}`).join(' '));
+		const parts = [headed ? first : `# ${s.title.trim() || 'Meeting'}`, '', details.join(' · '), ''];
+		const audio = this.audioLine(s);
+		if (audio) parts.push(audio, '');
+		parts.push((headed ? rest.join('\n') : s.summary).trim() || '*No summary generated.*', ...this.callouts(s));
+		const section = parts.join('\n');
+
+		const fingerprint = contentFingerprint(s);
+		const old = target instanceof TFile ? null : s.addedSection;
+		await vault.process(file, (data) => {
+			if (old === null) {
+				const gap = data === '' || data.endsWith('\n\n') ? '' : data.endsWith('\n') ? '\n' : '\n\n';
+				return `${data}${gap}${section}\n`;
+			}
+			if (!holdsOnce(data, old)) throw new Error("the meeting's section was just edited. Save again to choose what to do.");
+			const at = data.indexOf(old);
+			return data.slice(0, at) + section + data.slice(at + old.length);
+		});
+		return { path: file.path, fingerprint, section };
+	}
+
+	/** Write out what was just typed into this note, so that it is not overwritten. */
+	private async flushEditors(file: TFile): Promise<void> {
+		for (const { view } of this.plugin.app.workspace.getLeavesOfType('markdown')) {
+			if (view instanceof MarkdownView && view.file === file) await view.save();
+		}
+	}
+
+	private audioLine(s: MeetingSession): string | null {
+		// Read when writing, not earlier: the file may have been renamed while the save was running.
+		const path = s.savedAudioPath ?? s.audioSourcePath;
+		return path ? (audioEmbed(path) ?? `Audio: \`${path}\``) : null;
+	}
+
+	/** The memo and transcript, as far as the settings include them. */
+	private callouts(s: MeetingSession): string[] {
+		const parts: string[] = [];
+		if (this.plugin.settings.includeMemo && s.memo.trim()) {
+			parts.push('', calloutBlock('quote', 'Memo', s.memo.trim(), true));
+		}
+		if (this.plugin.settings.includeTranscript && s.transcript.trim()) {
+			parts.push('', calloutBlock('note', 'Transcript', s.transcript.trim(), true));
+		}
+		return parts;
 	}
 
 	/**

@@ -2,6 +2,7 @@ import {
 	App,
 	DropdownComponent,
 	Notice,
+	Platform,
 	PluginSettingTab,
 	Setting,
 	SettingDefinitionItem,
@@ -15,12 +16,14 @@ import {
 	DEFAULT_SETTINGS,
 	DEFAULT_SUMMARY_PROMPT,
 	mmt,
+	ModelOption,
 } from './types';
 import {
 	applyTemplate,
 	DEFAULT_REASONING_BUDGETS,
 	DEFAULT_SUMMARY_MAX_TOKENS,
 	isNewerVersion,
+	normalizeTag,
 	ReasoningLevel,
 	sanitizeFileName,
 	todayStamp,
@@ -50,6 +53,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 	// Model dropdowns by settings key, so the Test button can repopulate its own
 	// endpoint's dropdown in place without a re-render (keeping the status visible).
 	private modelDropdowns = new Map<string, DropdownComponent>();
+	private modelTexts = new Map<string, TextComponent>();
 	// Remembered across opens so reopening settings lands on the last-used tab.
 	private activeTab: SettingsTab = 'general';
 
@@ -393,6 +397,16 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 				s.generateTags = v;
 			}
 		);
+		this.textRow(
+			el,
+			'Default tags',
+			'Separated by commas. Suggested when none of the tags already in your vault fit.',
+			() => s.defaultTags.join(', '),
+			(v) => {
+				s.defaultTags = [...new Set(v.split(',').map(normalizeTag).filter(Boolean))];
+			},
+			{ resetTo: DEFAULT_SETTINGS.defaultTags.join(', ') }
+		);
 		this.renderSummaryLanguage(
 			new Setting(el)
 				.setName('Summary language')
@@ -474,10 +488,9 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 		this.toggleRow(
 			el,
 			'Capture system audio',
-			'Alternative to the device above: mix in system audio via a screen-share prompt. ' +
-				'Works on some platforms but not reliably on macOS — if no system audio is captured ' +
-				'you will be told, and recording continues with the microphone. On macOS, prefer the ' +
-				'"System audio device" option above.',
+			Platform.isWin
+				? "Record your computer's sound directly, with no extra software. Used when the device above is off or can't be opened."
+				: 'Works on Windows only. On this computer, use the system audio device above.',
 			() => s.captureSystemAudio,
 			(v) => {
 				s.captureSystemAudio = v;
@@ -563,7 +576,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 			opts
 		);
 		this.renderModel(
-			new Setting(el).setName('Model').setDesc('Populated after a successful test.'),
+			new Setting(el).setName('Model').setDesc('Test the connection to list the models, or type a name.'),
 			opts
 		);
 		this.renderTimeout(
@@ -640,32 +653,48 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 	}
 
 	private renderModel(setting: Setting, opts: EndpointOpts): void {
-		setting.addDropdown((d) => {
-			this.modelDropdowns.set(opts.modelKey, d);
-			this.populateModelDropdown(d, opts);
-			d.onChange(async (v) => {
-				this.plugin.settings[opts.modelKey] = v;
-				await this.plugin.saveSettings();
+		const settings = this.plugin.settings;
+		// Typed as well as picked: some servers don't list their models.
+		setting.settingEl.addClass('mh-model-setting');
+		setting
+			.addText((t) => {
+				this.modelTexts.set(opts.modelKey, t);
+				t.inputEl.ariaLabel = 'Model name';
+				t.setPlaceholder('Model name')
+					.setValue(settings[opts.modelKey])
+					.onChange(async (v) => {
+						settings[opts.modelKey] = v.trim();
+						this.showModel(opts);
+						await this.plugin.saveSettings();
+					});
+			})
+			.addDropdown((d) => {
+				this.modelDropdowns.set(opts.modelKey, d);
+				d.selectEl.ariaLabel = 'Models on this server';
+				this.showModel(opts);
+				d.onChange(async (v) => {
+					// The hint row is not a model: it must not wipe a typed name.
+					if (v) settings[opts.modelKey] = v;
+					this.modelTexts.get(opts.modelKey)?.setValue(settings[opts.modelKey]);
+					this.showModel(opts);
+					await this.plugin.saveSettings();
+				});
 			});
-		});
 	}
 
-	/** Fill a model dropdown from the discovered model list (in place, no re-render). */
-	private populateModelDropdown(d: DropdownComponent, opts: EndpointOpts): void {
-		const settings = this.plugin.settings;
+	/** Fill the model dropdown from the last test and select the saved model (in place, no re-render). */
+	private showModel(opts: EndpointOpts): void {
+		const d = this.modelDropdowns.get(opts.modelKey);
+		if (!d) return;
+		const models = this.plugin.settings[opts.modelsKey];
+		const current = this.plugin.settings[opts.modelKey];
+		const listed = models.some((m) => m.id === current);
 		d.selectEl.empty();
-		const models = settings[opts.modelsKey];
-		if (models.length === 0) {
-			d.addOption('', '— test the endpoint first —');
-			d.setDisabled(true);
-			return;
-		}
+		// A typed name the server didn't list must not look like one of its models.
+		if (!listed) d.addOption('', models.length === 0 ? '— test the endpoint first —' : '— pick a model —');
 		for (const m of models) d.addOption(m.id, m.name);
-		const current = settings[opts.modelKey];
-		const value = models.some((m) => m.id === current) ? current : models[0].id;
-		settings[opts.modelKey] = value;
-		d.setValue(value);
-		d.setDisabled(false);
+		d.setValue(listed ? current : '');
+		d.setDisabled(models.length === 0);
 	}
 
 	private renderTimeout(setting: Setting, opts: EndpointOpts): void {
@@ -722,11 +751,17 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 				statusEl.removeClass('is-ok', 'is-err');
 				const result = await testEndpoint(settings[opts.endpointKey], settings[opts.apiKeyKey]);
 				if (result.ok) {
+					const has = (models: ModelOption[]) => models.some((m) => m.id === settings[opts.modelKey]);
+					const typed = !!settings[opts.modelKey] && !has(settings[opts.modelsKey]);
 					settings[opts.modelsKey] = result.models;
-					if (!result.models.some((m) => m.id === settings[opts.modelKey])) {
-						settings[opts.modelKey] = result.models[0]?.id ?? '';
+					let note = '';
+					if (!has(result.models)) {
+						// Picked from another server's list: move on. Typed: the user knows better.
+						if (typed) note = `, "${settings[opts.modelKey]}" is not listed`;
+						else settings[opts.modelKey] = result.models[0]?.id ?? '';
 					}
-					statusEl.setText('✓ ' + result.message);
+					this.modelTexts.get(opts.modelKey)?.setValue(settings[opts.modelKey]);
+					statusEl.setText('✓ ' + result.message + note);
 					statusEl.addClass('is-ok');
 				} else {
 					// Keep the saved model and list: a server that is briefly unreachable
@@ -736,8 +771,7 @@ export class ScuttlebuttSettingTab extends PluginSettingTab {
 				}
 				await this.plugin.saveSettings();
 				// Refresh the model dropdown in place so the status message stays visible.
-				const modelDropdown = this.modelDropdowns.get(opts.modelKey);
-				if (modelDropdown) this.populateModelDropdown(modelDropdown, opts);
+				this.showModel(opts);
 				b.setButtonText('Test').setDisabled(false);
 			})
 		);
