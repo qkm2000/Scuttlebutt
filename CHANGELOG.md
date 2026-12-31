@@ -51,6 +51,14 @@ Planned for 1.5.0: several recordings in one meeting, also an idea from that for
 - Speaker labels from a WhisperX API server are shown. They were dropped, with a notice
   that the server had returned none.
 - You are told when a title or tags could not be generated.
+- You are now always asked before an unsaved meeting is replaced. An imported clip that was
+  not transcribed, because the run failed or was cancelled, used to be replaced silently.
+- Questions about discarding or replacing something start on "Cancel", so pressing Enter
+  twice no longer discards a meeting.
+- "Cancel" could be missed if a run moved on to its next step at the same moment, and the
+  result then appeared anyway.
+- Cancelling while a finished summary is being named and tagged now says that the summary
+  was kept.
 
 ## [1.3.0] - Lifeline (2026-12-30)
 

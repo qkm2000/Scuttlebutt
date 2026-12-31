@@ -2,6 +2,7 @@ import { App, FuzzySuggestModal, Modal, TFile } from 'obsidian';
 
 export class ConfirmModal extends Modal {
 	private confirmed = false;
+	private cancelBtn: HTMLButtonElement | null = null;
 
 	constructor(
 		app: App,
@@ -12,6 +13,12 @@ export class ConfirmModal extends Modal {
 		private onDismiss?: () => void
 	) {
 		super(app);
+	}
+
+	/** Obsidian focuses the first button on opening, so a second Enter would discard unread. */
+	open(): void {
+		super.open();
+		this.cancelBtn?.focus();
 	}
 
 	onOpen(): void {
@@ -25,6 +32,7 @@ export class ConfirmModal extends Modal {
 		};
 		const cancel = row.createEl('button', { text: 'Cancel' });
 		cancel.onclick = () => this.close();
+		this.cancelBtn = cancel;
 	}
 
 	onClose(): void {

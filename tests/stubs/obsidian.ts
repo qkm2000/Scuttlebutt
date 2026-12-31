@@ -26,6 +26,7 @@ export class FakeEl {
 	attrs: Record<string, string> = {};
 	style: Record<string, string> = {};
 	onclick: (() => void) | null = null;
+	onpointerdown: ((e: { button: number }) => void) | null = null;
 	createEl(tag: string, opts?: ElOptions): FakeEl {
 		const el = new FakeEl();
 		const o = typeof opts === 'string' ? { cls: opts } : (opts ?? {});

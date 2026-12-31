@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { button, openView, reviewed, setup, textarea, type Env } from './harness';
+import { button, openView, reviewed, settle, setup, textarea, type Env } from './harness';
 import { Component, FakeEl, fakeDocument, modals, TFile } from './stubs/obsidian';
 import { newSession } from '../src/types';
 
@@ -292,4 +292,17 @@ test('a box that only turns read-only for a title keeps its place', async () => 
 	s.stream = true;
 	view.render();
 	assert.equal(textarea(root).scrollTop, 20);
+});
+
+test('Cancel acts on press, since a render before the release would lose the click', async () => {
+	const { env, root } = await open();
+	const run = env.plugin.retranscribe();
+	await settle();
+	const { signal } = env.ai.transcriptions[0];
+	button(root, 'Cancel').onpointerdown!({ button: 2 });
+	assert.equal(signal.aborted, false);
+	button(root, 'Cancel').onpointerdown!({ button: 0 });
+	assert.equal(signal.aborted, true);
+	await run;
+	assert.equal(env.plugin.session.status, 'ready');
 });

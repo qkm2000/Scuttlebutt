@@ -978,6 +978,11 @@ export class ScuttlebuttView extends ItemView {
 			row.createDiv({ cls: 'mh-progress-label', text: s.progressLabel });
 			if (s.status === 'transcribing' || s.status === 'summarizing') {
 				const cancel = this.keep('cancel', row.createEl('button', { cls: 'mh-cancel-btn', text: 'Cancel' }));
+				// On press, not only on click: a run that moves on in between re-renders the button,
+				// and the browser then drops the click. Click still covers the keyboard.
+				cancel.onpointerdown = (e: PointerEvent) => {
+					if (e.button === 0) this.plugin.cancelActive();
+				};
 				cancel.onclick = () => this.plugin.cancelActive();
 			}
 		}

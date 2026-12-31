@@ -446,7 +446,7 @@ export class Pipeline {
 			this.plugin.recoveryFlow.saveDraft(s);
 
 			if (controller.signal.aborted) {
-				this.finishCancelled(s);
+				this.finishCancelled(s, 'The summary was already finished, so it was kept.');
 				return;
 			}
 			this.plugin.setStatus(s, 'ready');
@@ -484,13 +484,13 @@ export class Pipeline {
 	}
 
 	/** Reset the UI to a usable state after the user cancels, keeping any existing work. */
-	private finishCancelled(s: MeetingSession): void {
+	private finishCancelled(s: MeetingSession, message = 'Cancelled.'): void {
 		if (this.plugin.unloaded || this.plugin.session !== s) return;
 		s.error = null;
 		this.plugin.setStatus(s, s.summary ? 'ready' : s.audioData ? 'recorded' : 'idle');
 		this.plugin.setProgress(s, '', 0);
 		this.plugin.refreshViews();
-		new Notice('Cancelled.');
+		new Notice(message);
 	}
 
 	private async readContextDocs(s: MeetingSession): Promise<{ path: string; content: string }[]> {
